@@ -56,6 +56,17 @@ Traefik на `git.<домен>` (в base он открыт напрямую на
 301 на HTTPS, issuer Keycloak и личности — `https://…` без порта; переключение обратно на HTTP:18000 возвращает
 стенд как был. **Остаётся человеку:** настоящий сертификат и DNS.
 
+**Скрипт с этой машины в интернет** (домашний сервер / VPS с Docker):
+
+```bash
+make internet DOMAIN=tools.example.com          # TLS-слой, self-signed, BIND=0.0.0.0
+make internet DOMAIN=tools.example.com SERVER=1 # + Keycloak/Gitea на Postgres
+make internet DOMAIN=… CERT=/path/to/certs      # cert.pem + key.pem
+make internet-off                               # обратно на HTTP:18000
+```
+
+Скрипт: `infra/internet.sh`. DNS wildcard и проброс 80/443 — руками; без них SSO снаружи не заработает.
+
 ### Ш2. Keycloak в боевом режиме
 
 Сейчас `start-dev` с файловой БД — для сервера не годится.

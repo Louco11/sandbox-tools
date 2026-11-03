@@ -1,4 +1,4 @@
-.PHONY: setup stand demo-forge tls-cert lan local demo-identity demo-groups demo-access demo-data-rights demo-notify demo-connector validate-connector up bundle backup backup-verify backup-schedule restore migrate down reset ps logs psql env demo-gateway ci-image check deploy tools extend revoke agents
+.PHONY: setup stand demo-forge tls-cert lan local internet internet-off demo-identity demo-groups demo-access demo-data-rights demo-notify demo-connector validate-connector up bundle backup backup-verify backup-schedule restore migrate down reset ps logs psql env demo-gateway ci-image check deploy tools extend revoke agents
 
 # Команды стенда — только на сервере. Рабочая копия из infra/remote.sh стенда не имеет и второй не поднимает.
 stand:
@@ -22,6 +22,12 @@ bundle: ## Архив платформы для другого устройст�
 
 tls-cert: ## Самоподписанный сертификат для проверки TLS: make tls-cert [DOMAIN=…]
 	@./infra/tls.sh "$(DOMAIN)"
+
+internet: stand ## HTTPS наружу с этой машины: make internet DOMAIN=tools.example.com [SERVER=1] [CERT=self|/path]
+	@./infra/internet.sh enable "$(DOMAIN)" $(if $(filter 1 true yes,$(SERVER)),--server,) $(if $(CERT),--cert "$(CERT)",)
+
+internet-off: stand ## Вернуть стенд на HTTP:18000 / 127.0.0.1
+	@./infra/internet.sh disable
 
 public: ## Публичный экспорт в dist/public: платформа без тулов, секретов и личных данных (не пушит)
 	@./infra/publish.sh
