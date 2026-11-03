@@ -63,15 +63,13 @@ collaborator() {
   api -X PUT "$GITEA/api/v1/repos/$ORG/$REPO/collaborators/$1" -d '{"permission":"write"}' >/dev/null
 }
 
-# Учётка агента осталась служебной: ею главная читает состояние репозитория. Писать ею нельзя — пароль лежит
-# в .env стенда, а значит доступен любому агенту (Ч5). Ветки и PR — только личные боты <логин>-agent (шаг Б6).
-echo "→ агент $GITEA_AGENT_USER: только чтение (ветки и PR открывают личные боты)"
+echo "→ агент $GITEA_AGENT_USER: пушит ветки и открывает PR, в main не пишет"
 if ! user_exists "$GITEA_AGENT_USER"; then
   docker compose exec -T -u git gitea gitea admin user create \
     --username "$GITEA_AGENT_USER" --password "$GITEA_AGENT_PASSWORD" \
     --email agent@sandbox.local --must-change-password=false >/dev/null
 fi
-api -X PUT "$GITEA/api/v1/repos/$ORG/$REPO/collaborators/$GITEA_AGENT_USER" -d '{"permission":"read"}' >/dev/null
+collaborator "$GITEA_AGENT_USER"
 
 echo "→ деплоер $GITEA_DEPLOYER_USER: читает коммиты и пишет статус выкатки"
 if ! user_exists "$GITEA_DEPLOYER_USER"; then
@@ -80,6 +78,21 @@ if ! user_exists "$GITEA_DEPLOYER_USER"; then
     --email deployer@sandbox.local --must-change-password=false >/dev/null
 fi
 collaborator "$GITEA_DEPLOYER_USER"
+
+# npm-пакеты каркаса (@sandbox/*) живут в registry Gitea на имя организации. Публикация — правом орга,
+# а не коллаборатора репозитория: отдельная команда с единственным юнитом «пакеты».
+echo "→ npm-registry организации: команда packages ($GITEA_DEPLOYER_USER)"
+if [ "$(api "$GITEA/api/v1/orgs/$ORG/teams/search?q=packages&limit=1" | grep -c '"name":"packages"')" = 0 ]; then
+  api -X POST "$GITEA/api/v1/orgs/$ORG/teams" -d '{
+    "name":"packages","description":"Публикует пакеты каркаса в npm-registry","permission":"write",
+    "units":["repo.packages"],"includes_all_repositories":true
+  }' >/dev/null || true
+fi
+PKG_TEAM=$(api "$GITEA/api/v1/orgs/$ORG/teams/search?q=packages&limit=1" | sed -n 's/.*"id":\([0-9]*\).*/\1/p' | head -1)
+TEAM_MEMBERS=$(api "$GITEA/api/v1/teams/$PKG_TEAM/members" | grep -c "\"login\":\"$GITEA_DEPLOYER_USER\"" || true)
+if [ "$TEAM_MEMBERS" = 0 ]; then
+  api -X PUT "$GITEA/api/v1/teams/$PKG_TEAM/members/$GITEA_DEPLOYER_USER" >/dev/null
+fi
 
 echo "→ человек $GITEA_HUMAN_USER: одобряет и мержит PR в main"
 if ! user_exists "$GITEA_HUMAN_USER"; then
@@ -115,7 +128,8 @@ if [ -n "${GITEA_OIDC_SECRET:-}" ]; then
   else
     docker compose exec -T -u git gitea gitea admin auth add-oauth \
       --name "$AUTH_NAME" --provider openidConnect --key gitea --secret "$GITEA_OIDC_SECRET" \
-      --auto-discover-url "$DISCOVERY" --scopes "openid profile email groups" \
+      --auto-discover-url "$DISCOVERY" \
+      --scopes openid --scopes profile --scopes email --scopes groups \
       --group-claim-name groups --group-team-map "$GROUP_MAP" --group-team-map-removal >/dev/null
   fi
 fi

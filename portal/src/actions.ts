@@ -3,9 +3,8 @@
  * гейтвей по справочнику — здесь только понятная ошибка заранее. Личность до шага Б1 — заглушка SSO главной.
  * В гейтвей — токеном роли portal и подписанной личностью человека (X-Sandbox-Identity), в аудит — от его имени.
  */
-import { render as renderAgentConfigs } from '../../infra/agents/sync.ts';
-import { GATEWAY_URL, PORTAL_TOKEN } from './config.ts';
-import { forgeAs, gatewayTools, gitea, mainTools } from './data.ts';
+import { GATEWAY_URL, IDENTITY_URL, PORTAL_TOKEN } from './config.ts';
+import { gatewayTools, mainTools } from './data.ts';
 
 /** Заголовки решения человека: токен роли главной плюс его подписанная личность, как её выдал identity. */
 const asPerson = (actor: Person, extra: Record<string, string> = {}) => ({
@@ -16,8 +15,6 @@ const asPerson = (actor: Person, extra: Record<string, string> = {}) => ({
 
 /** Человек за кнопкой: логин для сообщений и его личность для гейтвея. */
 export interface Person { login: string; identity: string | null }
-
-export const removalBranch = (tool: string) => `remove/${tool}`;
 
 /** Отзыв инстанса (прод или превью): гейтвей сразу отвечает 403, уборщик удаляет контейнер. Только владелец. */
 export async function revokeInstance(actor: Person, instance: string): Promise<string> {
@@ -32,67 +29,25 @@ export async function revokeInstance(actor: Person, instance: string): Promise<s
   const preview = instance.includes('--');
   return preview
     ? `Превью ${instance} отозвано; уборщик удалит контейнер в течение минуты. Новый пуш ветки поднимет его снова.`
-    : `Прод-инстанс ${instance} отозван; уборщик удалит контейнер в течение минуты. Код тула ещё в main — уберите его PR.`;
+    : `Прод-инстанс ${instance} отозван; уборщик удалит контейнер в течение минуты. Код останется в репозитории — удалите его кнопкой ниже.`;
 }
 
-export interface TreeEntry { path: string; type: string; sha: string }
-
 /**
- * PR, убирающий тул из main: одним коммитом удаляет tools/<тул>, чистит package-lock и пересобирает
- * конфиги агентов. Коммит и PR — от бота того, кто нажал кнопку (`<логин>-agent`), а не общей учётной
- * записью: в истории репозитория видно, чьё это решение. Мержит, как обычно, человек после одобрения.
+ * Удаление репозитория тула — то же решение владельца, что и отзыв прод-инстанса, но убирает и код.
+ * Делает сервис личности админским токеном Gitea: у главной его нет. Кто решает за владельца,
+ * проверяется там же — по списку владельцев из гейтвея, а не по имени владельца манифеста.
  */
-export async function openRemovalPr(actor: Person, tool: string): Promise<string> {
-  const main = await mainTools();
-  const m = main.get(tool);
-  if (!m) throw new Error(`тула ${tool} нет в main`);
-  const owners = (await gatewayTools()).find((x) => x.name === tool)?.owners ?? [m.owner];
-  if (!owners.includes(actor.login)) throw new Error(`убрать ${tool} из main может только владелец (${m.owner}), а не ${actor.login}`);
-  const branch = removalBranch(tool);
-  const exists = await gitea(`/branches/${encodeURIComponent(branch)}`).then(() => true, () => false);
-  if (exists) throw new Error(`ветка ${branch} уже есть — PR на удаление открыт или не влит`);
-
-  const tree = await gitea<{ tree: TreeEntry[]; truncated: boolean }>('/git/trees/main?recursive=true&per_page=10000');
-  if (tree.truncated) throw new Error('дерево main слишком большое для одного запроса');
-  const files: Record<string, unknown>[] = tree.tree
-    .filter((e) => e.type === 'blob' && e.path.startsWith(`tools/${tool}/`))
-    .map((e) => ({ operation: 'delete', path: e.path, sha: e.sha }));
-
-  const read = async (path: string) => {
-    const f = await gitea<{ content: string; sha: string }>(`/contents/${path}?ref=main`);
-    return { text: Buffer.from(f.content, 'base64').toString('utf8'), sha: f.sha };
-  };
-  const update = (path: string, sha: string, text: string) =>
-    files.push({ operation: 'update', path, sha, content: Buffer.from(text).toString('base64') });
-
-  const lock = await read('package-lock.json');
-  const lockJson = JSON.parse(lock.text) as { packages: Record<string, { resolved?: string; link?: boolean }> };
-  for (const [k, v] of Object.entries(lockJson.packages)) {
-    if (k === `tools/${tool}` || (k.startsWith('node_modules/') && v.link && v.resolved === `tools/${tool}`)) delete lockJson.packages[k];
-  }
-  update('package-lock.json', lock.sha, `${JSON.stringify(lockJson, null, 2)}\n`);
-
-  const rest = [...main.keys()].filter((t) => t !== tool).sort();
-  const configs = renderAgentConfigs([{ name: 'sandbox', args: ['platform'] }, ...rest.map((t) => ({ name: `sandbox-${t}`, args: ['tool', t] }))]);
-  for (const [path, content] of Object.entries(configs)) {
-    const cur = await read(path).catch(() => null);
-    if (cur) update(path, cur.sha, `${JSON.stringify(content, null, 2)}\n`);
-  }
-
-  if (!actor.identity) throw new Error('нет подписанной личности — войдите заново');
-  const auth = await forgeAs(actor.identity);
-  await gitea('/contents', {
-    method: 'POST', auth,
-    body: { branch: 'main', new_branch: branch, message: `Удалить тул ${tool}\n\nПо решению владельца ${actor} (главная страница песочницы).`, files },
+export async function deleteToolRepo(actor: Person, tool: string): Promise<string> {
+  if (!(await mainTools()).has(tool)) throw new Error(`тула ${tool} нет среди репозиториев тулов`);
+  if (!actor.identity) throw new Error('нужен вход — удаление репозитория идёт под вашей личностью');
+  const res = await fetch(`${IDENTITY_URL}/forge/repo/${encodeURIComponent(tool)}`, {
+    method: 'DELETE',
+    headers: { 'X-Sandbox-Identity': actor.identity },
+    signal: AbortSignal.timeout(10_000),
   });
-  const pr = await gitea<{ number: number; html_url: string }>('/pulls', {
-    method: 'POST', auth,
-    body: {
-      head: branch, base: 'main', title: `Удалить тул ${tool}`,
-      body: `Владелец **${actor}** удаляет тул \`${tool}\` с главной страницы песочницы.\n\nУбирается \`tools/${tool}/\`, его записи в \`package-lock.json\` и MCP-сервер \`sandbox-${tool}\` из конфигов агентов. Данные в источниках не затрагиваются.\n\nОткрыто ботом владельца по его решению на главной. Мерж — после одобрения человеком и зелёного CI.`,
-    },
-  });
-  return `Открыт PR #${pr.number} на удаление кода ${tool} из main: ${pr.html_url}`;
+  const body = (await res.json().catch(() => ({}))) as { error?: string; deleted?: string };
+  if (!res.ok) throw new Error(body.error ?? `сервис личности: ${res.status}`);
+  return `Репозиторий ${body.deleted} удалён. Прод и превью этого тула отзовутся в течение минуты.`;
 }
 
 /** Явное продление владельцем — на ttl_days тула, не дальше потолка реестра (его держит гейтвей). */

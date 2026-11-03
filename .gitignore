@@ -2,3 +2,15 @@
 node_modules/
 dist/
 .DS_Store
+# Копии реестра для npm-пакета @sandbox/registry — генерирует публикатор, источник правды registry/
+packages/registry/sources.yaml
+packages/registry/directory.yaml
+# Учётка для npm publish пишется публикатором только в рабочую копию деплоера
+.npmrc
+packages/*/.npmrc
+# Клоны репозиториев тулов (platform/<slug>) — отдельные git-репозитории, платформе не принадлежат
+tools/
+
+# TLS-сертификаты стенда: в репозиторий не кладём
+infra/tls/*.pem
+infra/tls/tls.yml

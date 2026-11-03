@@ -41,8 +41,8 @@ const GITEA_URL = process.env.GITEA_URL ?? `http://${HOST}:13000`;
 const REPO = 'platform/internal-tools';
 const PUBLIC_PORT = '18000';
 
-function run(cmd: string, args: string[]) {
-  const r = spawnSync(cmd, args, { cwd: ROOT, encoding: 'utf8', env: { ...process.env, FORCE_COLOR: '0' } });
+function run(cmd: string, args: string[], cwd = ROOT) {
+  const r = spawnSync(cmd, args, { cwd, encoding: 'utf8', env: { ...process.env, FORCE_COLOR: '0' } });
   return { ok: r.status === 0, out: `${r.stdout ?? ''}${r.stderr ?? ''}`.trim() };
 }
 
@@ -59,7 +59,14 @@ const guard = async (fn: () => Promise<ReturnType<typeof ok | typeof fail>>) => 
 };
 
 const toolDir = (name: string) => join(ROOT, 'tools', name);
+const toolRepo = (name: string) => `platform/${name}`;
 const nameSchema = z.string().regex(/^[a-z][a-z0-9]*(-[a-z0-9]+)*$/).min(3).max(40);
+
+/** Реестр npm-пакетов каркаса для локальной установки в клоне тула; CI и Docker пишут свой .npmrc. */
+function ensureNpmrc(dir: string): void {
+  const file = join(dir, '.npmrc');
+  if (!existsSync(file)) writeFileSync(file, `@sandbox:registry=http://${HOST}:13000/api/packages/platform/npm\n`);
+}
 
 // ---------- доступ к репозиторию: от имени человека, а не общей учётки ---------------------------
 
@@ -73,8 +80,7 @@ const IDENTITY_URL = process.env.IDENTITY_URL ?? `http://id.${DOMAIN}:${PUBLIC_P
 interface Forge { user: string; token: string; expires_at: string; owner: string }
 let forge: Forge | null = null;
 
-async function forgeAccess(): Promise<Forge> {
-  if (forge && new Date(forge.expires_at).getTime() > Date.now() + 60_000) return forge;
+function personalKey(): string {
   const key = loadKey(`${DOMAIN}:${PUBLIC_PORT}`);
   if (!key) {
     throw new Error(
@@ -82,9 +88,14 @@ async function forgeAccess(): Promise<Forge> {
       + `Ключ ляжет в Keychain (или ~/.sandbox); в конфигах агента его нет. Можно передать и через ${KEY_ENV}.`,
     );
   }
+  return key;
+}
+
+async function forgeAccess(): Promise<Forge> {
+  if (forge && new Date(forge.expires_at).getTime() > Date.now() + 60_000) return forge;
   const res = await fetch(`${IDENTITY_URL}/forge/token`, {
     method: 'POST',
-    headers: { Authorization: `Bearer ${key}` },
+    headers: { Authorization: `Bearer ${personalKey()}` },
     signal: AbortSignal.timeout(15_000),
   }).catch((e: Error) => {
     throw new Error(`сервис личности недоступен (${IDENTITY_URL}): ${e.message}`);
@@ -101,13 +112,13 @@ const forgeAuth = async () => {
   return Buffer.from(`${f.user}:${f.token}`).toString('base64');
 };
 
-async function gitea<T>(path: string, init?: { method: string; body: unknown }): Promise<T> {
-  const res = await fetch(`${GITEA_URL}/api/v1/repos/${REPO}${path}`, {
+async function gitea<T>(path: string, init?: { method: string; body: unknown }, repo = REPO): Promise<T> {
+  const res = await fetch(`${GITEA_URL}/api/v1/repos/${repo}${path}`, {
     method: init?.method ?? 'GET',
     headers: { Authorization: `Basic ${await forgeAuth()}`, 'Content-Type': 'application/json' },
     body: init ? JSON.stringify(init.body) : undefined,
   });
-  if (!res.ok) throw new Error(`Gitea ${path}: ${res.status} ${await res.text().catch(() => '')}`.trim());
+  if (!res.ok) throw new Error(`Gitea ${repo}${path}: ${res.status} ${await res.text().catch(() => '')}`.trim());
   const type = res.headers.get('content-type') ?? '';
   return (type.includes('json') ? await res.json() : await res.text()) as T;
 }
@@ -120,10 +131,10 @@ interface Run {
   head_branch: string;
 }
 
-async function waitRun(sha: string, timeoutMs = 10 * 60_000): Promise<Run> {
+async function waitRun(sha: string, repo: string, timeoutMs = 10 * 60_000): Promise<Run> {
   const until = Date.now() + timeoutMs;
   while (Date.now() < until) {
-    const { workflow_runs } = await gitea<{ workflow_runs: Run[] }>('/actions/tasks?limit=50');
+    const { workflow_runs } = await gitea<{ workflow_runs: Run[] }>('/actions/tasks?limit=50', undefined, repo);
     const r = workflow_runs.find((w) => w.head_sha === sha);
     if (r && ['success', 'failure', 'cancelled', 'skipped'].includes(r.status)) return r;
     await new Promise((res) => setTimeout(res, 3000));
@@ -154,8 +165,11 @@ async function waitDeploy(sha: string, timeoutMs = 10 * 60_000): Promise<Deploy>
   throw new Error('деплоер не закончил выкатку за 10 минут');
 }
 
-async function runLog(r: Run): Promise<string> {
-  const raw = await gitea<string>(`/actions/jobs/${r.id}/logs`);
+async function runLog(r: Run, repo: string): Promise<string> {
+  // Лог джобы в Gitea может появиться позже статуса прогона (или не сохраниться у успешных):
+  // для ответа агенту это некритично — покажем хотя бы итог прогона.
+  const raw = await gitea<string>(`/actions/jobs/${r.id}/logs`, undefined, repo).catch(() => '');
+  if (!raw) return `CI: ${r.status} (лог джобы недоступен)`;
   return raw
     .split('\n')
     .map((l) => l.replace(/^\S+Z /, ''))
@@ -187,7 +201,7 @@ server.registerTool(
   'scaffold_tool',
   {
     description:
-      'Создать тул из шаблона: tools/<name>/ с tool.yaml, src/server.ts, ui/app.tsx, AGENTS.md. Манифест сразу проверяется против реестра',
+      'Создать тул: новый репозиторий platform/<name> в Gitea (сервис личности, с защитой main) с шаблоном tool.yaml, src/server.ts, ui/app.tsx и CI; локально клонируется в tools/<name>. Манифест сразу проверяется против реестра',
     inputSchema: {
       name: nameSchema.describe('slug тула, например team-workload-report'),
       title: z.string().min(3).describe('название для людей'),
@@ -214,32 +228,58 @@ server.registerTool(
       if (!check.ok) return fail(`Манифест не пройдёт контракт допуска:\n${check.errors.map((e) => `- ${e.path}: ${e.message}`).join('\n')}`);
 
       const dir = toolDir(input.name);
-      if (existsSync(dir)) return fail(`tools/${input.name} уже существует`);
+      if (existsSync(dir)) return fail(`tools/${input.name} уже существует (локальный клон репозитория тула)`);
 
+      // Файлы шаблона — в новый репозиторий platform/<name>; создаёт его сервис личности (шаг Б6),
+      // у агента нет админских прав Gitea.
       const exampleSource = input.sources[0];
       const exampleDataset = exampleSource ? Object.keys(registry.sources[exampleSource]!.datasets)[0]! : '';
-      cpSync(join(ROOT, 'templates', 'new-tool'), dir, { recursive: true });
-      const files = readdirSync(dir, { recursive: true, withFileTypes: true }).filter((f) => f.isFile());
-      for (const f of files) {
-        const p = join(f.parentPath, f.name);
-        const text = readFileSync(p, 'utf8')
-          .replaceAll('__TOOL_NAME__', input.name)
-          .replaceAll('__TITLE__', input.title.replaceAll("'", "\\'"))
-          .replaceAll('__DESCRIPTION__', input.description.replaceAll("'", "\\'"))
-          .replaceAll('__EXAMPLE_SOURCE__', exampleSource ?? '')
-          .replaceAll('__EXAMPLE_DATASET__', exampleDataset);
-        writeFileSync(p, text);
-      }
+      const templateDir = join(ROOT, 'templates', 'new-tool');
+      const files = readdirSync(templateDir, { recursive: true, withFileTypes: true })
+        .filter((f) => f.isFile())
+        .map((f) => {
+          const path = relative(templateDir, join(f.parentPath, f.name));
+          const text = readFileSync(join(f.parentPath, f.name), 'utf8')
+            .replaceAll('__TOOL_NAME__', input.name)
+            .replaceAll('__TITLE__', input.title.replaceAll("'", "\\'"))
+            .replaceAll('__DESCRIPTION__', input.description.replaceAll("'", "\\'"))
+            .replaceAll('__EXAMPLE_SOURCE__', exampleSource ?? '')
+            .replaceAll('__EXAMPLE_DATASET__', exampleDataset);
+          return { path, content: Buffer.from(text, 'utf8').toString('base64') };
+        });
       // Отметка начала работы — для метрики «время от задачи до превью» на главной. Комментарий, не поле контракта.
-      writeFileSync(join(dir, 'tool.yaml'), `# начат: ${new Date().toISOString()}\n${stringify(manifest)}`);
+      files.push({
+        path: 'tool.yaml',
+        content: Buffer.from(`# начат: ${new Date().toISOString()}\n${stringify(manifest)}`, 'utf8').toString('base64'),
+      });
 
-      const install = run('npm', ['install', '--no-audit', '--no-fund']);
+      const res = await fetch(`${IDENTITY_URL}/forge/repo`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${personalKey()}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: input.name, title: input.title, description: input.description, files }),
+        signal: AbortSignal.timeout(30_000),
+      }).catch((e: Error) => {
+        throw new Error(`сервис личности недоступен (${IDENTITY_URL}): ${e.message}`);
+      });
+      const created = (await res.json().catch(() => ({}))) as { error?: string; repo?: string; html_url?: string; clone_url?: string };
+      if (!res.ok || !created.clone_url) return fail(created.error ?? `создание репозитория: ${res.status}`);
+
+      const clone = run('git', [
+        '-c', 'credential.helper=', '-c', `http.extraHeader=Authorization: Basic ${await forgeAuth()}`,
+        'clone', created.clone_url, dir,
+      ]);
+      if (!clone.ok) return fail(`репозиторий ${created.repo} создан, но клон не удался:\n${clone.out}`);
+
+      ensureNpmrc(dir);
+      const install = run('npm', ['install', '--no-audit', '--no-fund'], dir);
       if (!install.ok) return fail(`npm install не прошёл:\n${install.out}`);
       // Новый тул сразу доступен всем агентам как MCP-сервер sandbox-<имя>.
       const agentConfigs = syncAgentConfigs();
 
       return ok({
-        created: [...files.map((f) => relative(ROOT, join(f.parentPath, f.name))), `tools/${input.name}/tool.yaml`].sort(),
+        repo: created.repo,
+        url: created.html_url,
+        clone: relative(ROOT, dir),
         agent_configs: agentConfigs,
         example: exampleSource
           ? `src/server.ts читает ${exampleSource}/${exampleDataset} — замените на логику задачи`
@@ -248,9 +288,9 @@ server.registerTool(
           `Прочитайте tools/${input.name}/AGENTS.md`,
           'Логика — в src/server.ts (action + ctx.query / ctx.prepareWrite), интерфейс — в ui/app.tsx (@sandbox/ui-kit)',
           `validate_manifest { name: "${input.name}" }`,
-          'git add + commit (tools/<name>, package-lock.json и конфиги агентов: .mcp.json, .cursor/mcp.json, opencode.json)',
+          `git add + commit в клоне tools/${input.name} (это отдельный репозиторий ${created.repo})`,
           `deploy_preview { name: "${input.name}" } — вернёт ссылку для заказчика`,
-          `open_pull_request { name: "${input.name}", … } — когда заказчик доволен превью; мержит человек`,
+          `open_pull_request { name: "${input.name}", … } — PR в main репозитория тула; мержит человек`,
         ],
       });
     }),
@@ -334,9 +374,15 @@ server.registerTool(
   },
   ({ name }) =>
     guard(async () => {
-      if (!existsSync(toolDir(name))) return fail(`нет tools/${name}`);
-      const contract = run('node', ['--disable-warning=ExperimentalWarning', 'packages/manifest/src/cli.ts', name]);
-      const types = run('npx', ['tsc', '-p', 'tsconfig.json']);
+      const dir = toolDir(name);
+      if (!existsSync(dir)) return fail(`нет tools/${name} — локального клона репозитория тула`);
+      ensureNpmrc(dir);
+      if (!existsSync(join(dir, 'node_modules'))) {
+        const install = run('npm', ['install', '--no-audit', '--no-fund'], dir);
+        if (!install.ok) return fail(`npm install не прошёл:\n${install.out}`);
+      }
+      const contract = run('node', ['node_modules/@sandbox/manifest/dist/cli.js'], dir);
+      const types = run('npx', ['tsc', '-p', 'tsconfig.json'], dir);
       const report = `Контракт допуска:\n${contract.out}\n\nТипы: ${types.ok ? 'ок' : `\n${types.out}`}`;
       return contract.ok && types.ok ? ok(report) : fail(report);
     }),
@@ -351,30 +397,25 @@ server.registerTool(
   },
   ({ name }) =>
     guard(async () => {
-      if (!existsSync(toolDir(name))) return fail(`нет tools/${name}`);
-      // Файлы тула должны быть под git: иначе push уйдёт без них, а конвейер честно выкатит пустоту.
-      const tracked = run('git', ['ls-files', '--', `tools/${name}`]).out;
-      if (!tracked) {
-        const why = run('git', ['check-ignore', '-v', '--', `tools/${name}/tool.yaml`]).out;
-        return fail(
-          `файлы tools/${name} не под git — превью собирать не из чего.\n`
-          + (why ? `Их игнорирует правило: ${why}\n` : 'Сделайте git add tools/' + name + '\n'),
-        );
-      }
-      const dirty = run('git', ['status', '--porcelain', '--', `tools/${name}`, 'package.json', 'package-lock.json']).out;
+      const dir = toolDir(name);
+      if (!existsSync(dir)) return fail(`нет tools/${name} — локального клона репозитория тула`);
+      const repo = toolRepo(name);
+      // Превью собирается только из коммита: незакоммиченное в него не попадёт.
+      const dirty = run('git', ['status', '--porcelain'], dir).out;
       if (dirty) return fail(`Есть незакоммиченные изменения — превью собирается только из коммита:\n${dirty}`);
+      if (!run('git', ['ls-files'], dir).out) return fail(`в клоне tools/${name} нет файлов под git`);
 
-      const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).trim();
+      const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
       const push = run('git', [
         '-c', 'credential.helper=', '-c', `http.extraHeader=Authorization: Basic ${await forgeAuth()}`,
-        'push', '-f', `${GITEA_URL}/${REPO}.git`, `HEAD:refs/heads/preview/${name}`,
-      ]);
+        'push', '-f', 'origin', `HEAD:refs/heads/preview/${name}`,
+      ], dir);
       if (!push.ok) return fail(`git push не прошёл:\n${push.out}`);
 
       const started = Date.now();
-      const r = await waitRun(sha);
-      const log = await runLog(r);
-      const link = `${GITEA_URL}/${REPO}/actions/runs/${r.run_number}`;
+      const r = await waitRun(sha, repo);
+      const log = await runLog(r, repo);
+      const link = `${GITEA_URL}/${repo}/actions/runs/${r.run_number}`;
       const seconds = Math.round((Date.now() - started) / 1000);
       if (r.status !== 'success') return fail(`CI: ${r.status} за ${seconds} с (${link})\n\n${log}`);
 
@@ -421,10 +462,11 @@ server.registerTool(
       const logs = { out: res.ok ? (body.logs ?? '') : (body.message ?? '') };
 
       let ci = 'нет прогонов';
-      const { workflow_runs } = await gitea<{ workflow_runs: Run[] }>('/actions/tasks?limit=50');
+      const repo = toolRepo(name);
+      const { workflow_runs } = await gitea<{ workflow_runs: Run[] }>('/actions/tasks?limit=50', undefined, repo);
       const last = workflow_runs.find((w) => w.head_branch === `preview/${name}`);
       if (last) {
-        ci = `${last.status} (${GITEA_URL}/${REPO}/actions/runs/${last.run_number})\n${await runLog(last)}`;
+        ci = `${last.status} (${GITEA_URL}/${repo}/actions/runs/${last.run_number})\n${await runLog(last, repo)}`;
         const d = await deployOf(last.head_sha).catch((e: Error) => ({ state: 'waiting', log: e.message }));
         ci += `\n\n--- выкатка: ${d.state} ---\n${d.log.trim()}`;
       }
@@ -460,8 +502,10 @@ server.registerTool(
       const head = branch ?? (name ? `preview/${name}` : null);
       if (!head) return fail('укажите name (тул после deploy_preview) или branch');
       if (head === 'main') return fail('PR из main в main не бывает');
+      // Тул — PR в main его собственного репозитория; ветка каркаса — PR в монорепозиторий платформы.
+      const repo = name ? toolRepo(name) : REPO;
 
-      const open = await gitea<PullRequest[]>('/pulls?state=open&limit=50');
+      const open = await gitea<PullRequest[]>('/pulls?state=open&limit=50', undefined, repo);
       const existing = open.find((p) => p.head.ref === head);
       if (existing) return ok({ status: 'уже открыт', pr: existing.html_url, next: 'ждите одобрения человеком; новые коммиты в ветку сбросят одобрение' });
 
@@ -474,7 +518,7 @@ server.registerTool(
         `Открыто агентом ${(await forgeAccess()).user} от имени ${(await forgeAccess()).owner} через mcp-sandbox.`,
         'Мерж — только после одобрения человеком и зелёного CI. Свой PR автор не одобряет.',
       ].join('\n');
-      const pr = await gitea<PullRequest>('/pulls', { method: 'POST', body: { head, base: 'main', title, body } });
+      const pr = await gitea<PullRequest>('/pulls', { method: 'POST', body: { head, base: 'main', title, body } }, repo);
       return ok({ status: 'открыт', pr: pr.html_url, preview, next: 'человек смотрит превью, одобряет и мержит PR в Gitea; после мержа деплоер выкатит прод' });
     }),
 );

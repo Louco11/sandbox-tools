@@ -5,7 +5,6 @@
   "workspaces": [
     "packages/*",
     "gateway",
-    "tools/*",
     "mcp-sandbox",
     "connectors/*",
     "infra/identity"

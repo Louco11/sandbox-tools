@@ -1,17 +1,18 @@
 /**
- * Единственный способ выкатить тул. Вызывает деплоер (infra/deployer) после зелёного CI; вручную — `make deploy TOOL=…`.
- * Рабочий каталог — дерево выкатываемого коммита; сам скрипт и Dockerfile — из доверенной копии каркаса
- * (в деплоере — из main на момент сборки стенда), поэтому ветка не может поменять то, как её выкатывают.
+ * Единственный способ выкатить тул. Вызывает деплоер (infra/deployer) после зелёного CI;
+ * вручную — `make deploy TOOL=…` из клона репозитория тула.
+ * Рабочий каталог — корень репозитория тула (checkout выкатываемого коммита); сам скрипт и Dockerfile —
+ * из доверенной копии каркаса (в деплоере — из main на момент сборки стенда), поэтому ветка не может
+ * поменять то, как её выкатывают.
  *
- *   node charts/tool-base/deploy.ts <tool>                     прод-инстанс
- *   node charts/tool-base/deploy.ts <tool> --preview <branch>  превью <tool>--<ветка>, TTL ≤ 7 дней
- *   node charts/tool-base/deploy.ts --changed                  main → прод всех тулов, ветка → превью изменённых
+ *   node charts/tool-base/deploy.ts <tool>                     прод-инстанс (main репозитория тула)
+ *   node charts/tool-base/deploy.ts <tool> --preview <branch>  превью <tool>--preview, TTL ≤ 7 дней
  *
- * Шаги: гейтвей валидирует манифест и выдаёт секрет → сборка общего образа →
- * контейнер только в сети tools (без выхода куда-либо, кроме гейтвея) → роут в Traefik.
+ * Шаги: гейтвей валидирует манифест и выдаёт секрет → сборка общего образа (каркас из npm-registry
+ * Gitea) → контейнер только в сети tools → роут в Traefik.
  */
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parse } from 'yaml';
 
@@ -22,10 +23,11 @@ const DEPLOY_TOKEN = process.env.GATEWAY_DEPLOY_TOKEN ?? readDotEnv('GATEWAY_DEP
 const DOCKERFILE = join(import.meta.dirname, 'Dockerfile');
 // Домен витрины: tools.localhost на самом стенде, tools.<ip>.sslip.io в локальной сети (make lan).
 const DOMAIN = process.env.SANDBOX_DOMAIN ?? readDotEnv('SANDBOX_DOMAIN') ?? 'tools.localhost';
-// Превью всех тулов — только если ветка меняет то, что попадает в образ тула: SDK и ui-kit (packages/).
-// charts/tool-base деплоер берёт из своей доверенной копии, а не из ветки, — правка там превью не меняет.
-// gateway/, infra/, portal/ и прочий каркас ветка не превьюит вовсе (AGENTS.md). package-lock — не в счёт.
-const FRAMEWORK_PATHS = ['packages/'];
+// Каркас для npm ci в образе: в деплоере — gitea:3000 (сборка в сети BUILD_NETWORK),
+// на машине разработчика — опубликованный порт Gitea через host.docker.internal.
+// gitea:3000 резолвится везде: в сетях Docker (встроенный DNS) и на хосте (запись «127.0.0.1 gitea»
+// в /etc/hosts + публикация порта 3000 на 127.0.0.1). ROOT_URL Gitea — тот же адрес.
+const NPM_REGISTRY = process.env.NPM_REGISTRY_URL ?? 'http://gitea:3000/api/packages/platform/npm';
 
 function readDotEnv(key: string): string | undefined {
   if (!existsSync('.env')) return undefined;
@@ -35,12 +37,6 @@ function readDotEnv(key: string): string | undefined {
 
 function sh(cmd: string, args: string[], opts: { quiet?: boolean } = {}): string {
   return execFileSync(cmd, args, { encoding: 'utf8', stdio: opts.quiet ? ['ignore', 'pipe', 'pipe'] : ['ignore', 'pipe', 'inherit'] }).trim();
-}
-
-function allTools(): string[] {
-  return readdirSync('tools', { withFileTypes: true })
-    .filter((d) => d.isDirectory() && existsSync(`tools/${d.name}/tool.yaml`))
-    .map((d) => d.name);
 }
 
 interface Registered {
@@ -59,7 +55,7 @@ class Retired extends Error {
 }
 
 async function register(tool: string, branch?: string, attempt = 1): Promise<Registered> {
-  const manifest = parse(readFileSync(`tools/${tool}/tool.yaml`, 'utf8'));
+  const manifest = parse(readFileSync('tool.yaml', 'utf8'));
   // Гейтвей может перезапускаться (пересборка, миграция). Это не «тул не собрался» — ждём и повторяем.
   const res = await fetch(`${GATEWAY_URL}/v1/admin/tools`, {
     method: 'POST',
@@ -103,17 +99,23 @@ async function deploy(tool: string, branch?: string): Promise<void> {
   if (access_warning) console.log(`  внимание: ${access_warning}`);
 
   const image = `sandbox-tool/${instance}:latest`;
-  sh('docker', ['build', '-q', '-f', DOCKERFILE, '--build-arg', `TOOL=${tool}`, '-t', image, '.']);
+  sh('docker', [
+    'build', '-q', '-f', DOCKERFILE,
+    '--build-arg', `NPM_REGISTRY=${NPM_REGISTRY}`,
+    // Хостовая сеть: gitea:3000 резолвится из /etc/hosts хоста, npmjs — штатно.
+    '--network', 'host',
+    '-t', image, '.',
+  ]);
   console.log(`  образ: ${image}`);
 
   const container = `tool-${instance}`;
   spawnSync('docker', ['rm', '-f', container], { stdio: 'ignore' });
-  const owner = String(parse(readFileSync(`tools/${tool}/tool.yaml`, 'utf8')).owner);
+  const owner = String(parse(readFileSync('tool.yaml', 'utf8')).owner);
   const labels: Record<string, string> = {
     'traefik.enable': 'true',
     'traefik.docker.network': 'sandbox_tools',
     [`traefik.http.routers.${instance}.rule`]: `Host(\`${instance}.${DOMAIN}\`)`,
-    [`traefik.http.routers.${instance}.entrypoints`]: 'web',
+    [`traefik.http.routers.${instance}.entrypoints`]: process.env.SANDBOX_ENTRYPOINTS ?? 'web',
     // Оба фасада — только после входа в IdP: Traefik вырезает чужой X-Sandbox-Identity и спрашивает identity.
     // Браузер приходит с кукой сессии, MCP-хост — с сессией от device flow в заголовке Authorization.
     [`traefik.http.routers.${instance}.middlewares`]: 'strip-identity@docker,sandbox-auth@docker',
@@ -144,49 +146,20 @@ async function deploy(tool: string, branch?: string): Promise<void> {
   console.log(`  mcp: ${url}/mcp`);
 }
 
-function changedTools(): { tools: string[]; branch: string; preview: boolean } {
-  const branch = process.env.DEPLOY_BRANCH ?? sh('git', ['rev-parse', '--abbrev-ref', 'HEAD']);
-  if (branch === 'main') return { tools: allTools(), branch, preview: false };
-
-  const diff = sh('git', ['diff', '--name-only', 'origin/main...HEAD'], { quiet: true }).split('\n').filter(Boolean);
-  const framework = diff.some((f) => FRAMEWORK_PATHS.some((p) => f.startsWith(p)));
-  const touched = new Set(diff.filter((f) => f.startsWith('tools/')).map((f) => f.split('/')[1]!));
-  const tools = allTools().filter((t) => framework || touched.has(t));
-  return { tools, branch, preview: true };
-}
-
 async function main() {
   if (!DEPLOY_TOKEN) throw new Error('нет GATEWAY_DEPLOY_TOKEN');
-  const args = process.argv.slice(2);
-
-  if (args[0] === '--changed') {
-    const { tools, branch, preview } = changedTools();
-    if (!tools.length) {
-      console.log(`В ветке ${branch} тулы не менялись — деплоить нечего.`);
+  const [tool, flag, branch] = process.argv.slice(2);
+  if (!tool) throw new Error('укажите тул: deploy.ts <tool> [--preview <branch>] (cwd — корень репозитория тула)');
+  if (!existsSync('tool.yaml')) throw new Error('нет tool.yaml в текущем каталоге — запускайте из корня репозитория тула');
+  try {
+    await deploy(tool, flag === '--preview' ? branch : undefined);
+  } catch (e) {
+    if (e instanceof Retired) {
+      console.log(`  пропущен: ${e.message}. Код тула ещё в main — уберите его PR (кнопка на главной странице песочницы)`);
       return;
     }
-    // Истёкший или отозванный тул пропускаем с подсказкой; другая ошибка одного тула не мешает выкатить
-    // остальные, но выкатку в целом роняет.
-    const failed: string[] = [];
-    for (const t of tools) {
-      try {
-        await deploy(t, preview ? branch : undefined);
-      } catch (e) {
-        if (e instanceof Retired) {
-          console.log(`  пропущен: ${e.message}. Код тула ещё в main — уберите его PR (кнопка на главной странице песочницы)`);
-        } else {
-          console.error(`  ✗ ${(e as Error).message}`);
-          failed.push(t);
-        }
-      }
-    }
-    if (failed.length) throw new Error(`не выкачены: ${failed.join(', ')}`);
-    return;
+    throw e;
   }
-
-  const [tool, flag, branch] = args;
-  if (!tool || !existsSync(`tools/${tool}/tool.yaml`)) throw new Error(`нет tools/${tool ?? '<tool>'}/tool.yaml`);
-  await deploy(tool, flag === '--preview' ? branch : undefined);
 }
 
 main().catch((e: Error) => {

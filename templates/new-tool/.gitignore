@@ -1,0 +1,7 @@
+node_modules/
+dist/
+# Пишется под окружение (агент — localhost, CI и Docker — gitea:3000), в git не нужен
+.npmrc
+# URL тарболов в нём — хост автора, чужим окружением не скачать: зависимости ставятся по package.json
+package-lock.json
+.DS_Store

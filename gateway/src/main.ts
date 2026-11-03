@@ -3,7 +3,7 @@ import { statSync } from 'node:fs';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { ADMINS, loadRegistry, validateManifest, type Registry } from '@sandbox/manifest';
-import { REGISTRY_DEMO_PATH, REGISTRY_PATH, config, registry, registryState, setRegistry, type AdminScope } from './config.ts';
+import { REGISTRY_PATH, config, registry, registryState, setRegistry, type AdminScope } from './config.ts';
 import { audit } from './audit.ts';
 import { service } from './db.ts';
 import { HttpError, badRequest, forbidden, unauthorized } from './errors.ts';
@@ -180,7 +180,7 @@ setInterval(() => {
   if (mtime === registryMtime) return;
   registryMtime = mtime;
   try {
-    const next = loadRegistry(REGISTRY_PATH, REGISTRY_DEMO_PATH);
+    const next = loadRegistry(REGISTRY_PATH);
     const problems = registryProblems(next);
     if (problems.length) throw new Error(problems.join('; '));
     setRegistry(next);
@@ -313,7 +313,7 @@ app.put('/v1/admin/tools/:name/access', route(async (req, res) => {
 
 /** Может ли человек открыть этот инстанс — для ForwardAuth: отказ должен случиться до тула. */
 app.get('/v1/admin/access-check', route(async (req, res) => {
-  requireAdmin(req, 'access.check');
+  requireAdmin(req, 'groups.read');
   const instance = String(req.query.instance ?? '');
   const actor = parseActor(String(req.query.login ?? ''));
   if (!instance || !actor) throw badRequest('нужны instance и login');
@@ -329,7 +329,7 @@ app.get('/v1/admin/access-check', route(async (req, res) => {
 
 /** Что из списка доступно человеку — для каталога на главной: показываем только его тулы. */
 app.post('/v1/admin/access-check', route(async (req, res) => {
-  requireAdmin(req, 'access.check');
+  requireAdmin(req, 'groups.read');
   const actor = parseActor(String(req.body?.login ?? ''));
   const instances = Array.isArray(req.body?.instances) ? req.body.instances.map(String).slice(0, 200) : [];
   if (!actor) throw badRequest('нужен login');

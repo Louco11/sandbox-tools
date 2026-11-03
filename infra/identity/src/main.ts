@@ -18,16 +18,19 @@ import { randomUUID, createHash, randomBytes, createPublicKey } from 'node:crypt
 import { SignJWT, jwtVerify, exportJWK, exportPKCS8, importPKCS8, generateKeyPair, createRemoteJWKSet, type JWTPayload } from 'jose';
 import { bootstrap, groupsOf, waitForKeycloak } from './keycloak.ts';
 import { auditKey, checkKey, GRACE_HOURS, issueKey, listKeys, revokeAll, revokeKey, type KeyRow } from './keys.ts';
-import { dropForgeTokens, FORGE_TOKEN_HOURS, forgeToken, remoteScript, sweepForgeTokens } from './forge.ts';
+import { createToolRepo, deleteToolRepo, dropForgeTokens, FORGE_TOKEN_HOURS, forgeToken, remoteScript, sweepForgeTokens, type ToolRepoFile } from './forge.ts';
 import { loadDirectory, ADMINS, APPROVERS, DEVELOPERS } from '@sandbox/manifest';
 
 const PORT = Number(process.env.PORT ?? 8080);
 const DOMAIN = process.env.SANDBOX_DOMAIN ?? 'tools.localhost';
 const PUBLIC_PORT = process.env.SANDBOX_PUBLIC_PORT ?? '18000';
-const BASE = `http://${DOMAIN}:${PUBLIC_PORT}`;
-const SELF = `http://id.${DOMAIN}:${PUBLIC_PORT}`;
+// Схема и порт вынесены: локально http://…:18000, за TLS https://… без порта (SANDBOX_SCHEME=https, порт пустой).
+const SCHEME = process.env.SANDBOX_SCHEME ?? 'http';
+const origin = (host: string) => `${SCHEME}://${host}${PUBLIC_PORT ? `:${PUBLIC_PORT}` : ''}`;
+const BASE = origin(DOMAIN);
+const SELF = origin(`id.${DOMAIN}`);
 const KEYCLOAK_URL = process.env.KEYCLOAK_URL ?? 'http://keycloak:8080';
-const KEYCLOAK_PUBLIC = process.env.KEYCLOAK_PUBLIC_URL ?? `http://auth.${DOMAIN}:${PUBLIC_PORT}`;
+const KEYCLOAK_PUBLIC = process.env.KEYCLOAK_PUBLIC_URL ?? origin(`auth.${DOMAIN}`);
 const REALM = process.env.KEYCLOAK_REALM ?? 'sandbox';
 const CLIENT_ID = process.env.KEYCLOAK_CLIENT_ID ?? 'sandbox';
 const STATE_DIR = process.env.STATE_DIR ?? '/state';
@@ -35,8 +38,6 @@ const DIRECTORY_PATH = process.env.DIRECTORY_PATH ?? '/registry/directory.yaml';
 const HUMAN = process.env.SANDBOX_HUMAN || 'ivan.petrov';
 const GATEWAY_URL = process.env.GATEWAY_URL ?? 'http://gateway:8080';
 const GATEWAY_TOKEN = process.env.GATEWAY_IDENTITY_TOKEN ?? '';
-/** Токен портала: с ним портал просит доступ к репозиторию от имени человека, который нажал кнопку (Ч5). */
-const PORTAL_TOKEN = process.env.IDENTITY_PORTAL_TOKEN ?? '';
 const SESSION_HOURS = Number(process.env.IDENTITY_SESSION_HOURS ?? 8);
 /** Личность живёт минуты: украденный заголовок бесполезен почти сразу. */
 const IDENTITY_TTL = process.env.IDENTITY_TOKEN_TTL ?? '2m';
@@ -352,46 +353,108 @@ async function devicePoll(req: http.IncomingMessage, res: http.ServerResponse) {
  */
 async function forgeApi(req: http.IncomingMessage, res: http.ServerResponse) {
   const bearer = (req.headers.authorization ?? '').replace(/^Bearer /i, '').trim();
-
-  // Два пути к одному и тому же боту человека:
-  //   * агент приходит с личным ключом — тогда нужна группа sandbox-developers;
-  //   * портал приходит со своим служебным токеном и подписанной личностью того, кто нажал кнопку, —
-  //     право нажать портал проверил сам (владелец тула), и PR откроется ботом этого человека, а не общей
-  //     учётной записью. Без этого пути пришлось бы держать на стенде учётку, которой пишет кто угодно (Ч5).
-  let owner: string | null = null;
-  let how = '';
-  if (PORTAL_TOKEN && bearer === PORTAL_TOKEN) {
-    // Личность проверяем подписью, а не на слово: заголовок ставит Traefik, аудитория — сам портал.
-    const header = (req.headers['x-sandbox-identity'] as string | undefined) ?? '';
-    const person = header ? await verify(header, 'portal').then((r) => r.payload.sub, () => null) : null;
-    if (!person) return json(res, 401, { error: 'портал не передал подписанную личность человека' });
-    owner = person;
-    how = 'портал, от имени человека';
-  } else {
-    const key = bearer
-      ? await checkKey(bearer, { agent: req.headers['user-agent'], ip: (req.headers['x-forwarded-for'] as string | undefined)?.split(',')[0]?.trim() })
-      : null;
-    if (!key) return json(res, 401, { error: 'нужен личный ключ MCP: bin/sandbox-mcp login' });
-    const groups = await freshGroups(key.owner);
-    if (!groups.includes(DEVELOPERS)) {
-      await auditKey({ actor: key.owner, operation: 'forge.token', allowed: false, reason: `нет группы ${DEVELOPERS}` });
-      return json(res, 403, {
-        error: `собирать тулы агентом может тот, кто состоит в группе ${DEVELOPERS}. Попросите администратора песочницы добавить вас`,
-      });
-    }
-    owner = key.owner;
-    how = `ключ ${key.prefix}`;
+  const key = bearer
+    ? await checkKey(bearer, { agent: req.headers['user-agent'], ip: (req.headers['x-forwarded-for'] as string | undefined)?.split(',')[0]?.trim() })
+    : null;
+  if (!key) {
+    return json(res, 401, { error: 'нужен личный ключ MCP: bin/sandbox-mcp login' });
   }
-
+  const groups = await freshGroups(key.owner);
+  if (!groups.includes(DEVELOPERS)) {
+    await auditKey({ actor: key.owner, operation: 'forge.token', allowed: false, reason: `нет группы ${DEVELOPERS}` });
+    return json(res, 403, {
+      error: `собирать тулы агентом может тот, кто состоит в группе ${DEVELOPERS}. Попросите администратора песочницы добавить вас`,
+    });
+  }
   try {
-    const token = await forgeToken(owner);
-    await auditKey({ actor: owner, operation: 'forge.token', allowed: true, reason: `агент ${token.user}, ${how}` });
-    return json(res, 200, { ...token, owner, hours: FORGE_TOKEN_HOURS });
+    const token = await forgeToken(key.owner);
+    await auditKey({ actor: key.owner, operation: 'forge.token', allowed: true, reason: `агент ${token.user}, ключ ${key.prefix}` });
+    return json(res, 200, { ...token, owner: key.owner, hours: FORGE_TOKEN_HOURS });
   } catch (e) {
-    await auditKey({ actor: owner, operation: 'forge.token', allowed: false, reason: (e as Error).message });
+    await auditKey({ actor: key.owner, operation: 'forge.token', allowed: false, reason: (e as Error).message });
     return json(res, 502, { error: (e as Error).message });
   }
 }
+
+/**
+ * Создание репозитория нового тула. Та же дверь, что и /forge/token: личный ключ + sandbox-developers.
+ * Файлы шаблона присылает mcp-sandbox; здесь — только проверка формы и админские операции в Gitea.
+ */
+async function forgeRepoApi(req: http.IncomingMessage, res: http.ServerResponse) {
+  const bearer = (req.headers.authorization ?? '').replace(/^Bearer /i, '').trim();
+  const key = bearer
+    ? await checkKey(bearer, { agent: req.headers['user-agent'], ip: (req.headers['x-forwarded-for'] as string | undefined)?.split(',')[0]?.trim() })
+    : null;
+  if (!key) return json(res, 401, { error: 'нужен личный ключ MCP: bin/sandbox-mcp login' });
+  const groups = await freshGroups(key.owner);
+  if (!groups.includes(DEVELOPERS)) {
+    await auditKey({ actor: key.owner, operation: 'forge.repo', allowed: false, reason: `нет группы ${DEVELOPERS}` });
+    return json(res, 403, { error: `создавать репозитории тулов может группа ${DEVELOPERS}` });
+  }
+  try {
+    const body = await readJson(req, 2_000_000);
+    const { name, title, description, files } = body as { name?: string; title?: string; description?: string; files?: ToolRepoFile[] };
+    if (!name || !/^[a-z][a-z0-9]*(-[a-z0-9]+)*$/.test(name) || name.length < 3 || name.length > 40) {
+      return json(res, 400, { error: 'name: slug 3–40 символов, строчные буквы, цифры и дефисы' });
+    }
+    if (!title || title.length < 3 || !description || description.length < 10) {
+      return json(res, 400, { error: 'title (от 3 символов) и description (от 10) обязательны' });
+    }
+    if (!Array.isArray(files) || !files.length || files.length > 30) {
+      return json(res, 400, { error: 'files: 1–30 файлов шаблона' });
+    }
+    for (const f of files) {
+      const okPath = typeof f.path === 'string' && /^[a-zA-Z0-9._/-]+$/.test(f.path) && !f.path.startsWith('/') && !f.path.split('/').includes('..');
+      if (!okPath || f.path === '.env' || typeof f.content !== 'string') {
+        return json(res, 400, { error: `недопустимый файл: ${String(f.path).slice(0, 100)}` });
+      }
+      if (Buffer.from(f.content, 'base64').length > 1_000_000) return json(res, 400, { error: `файл больше 1 МБ: ${f.path}` });
+    }
+    if (!files.some((f) => f.path === 'tool.yaml')) return json(res, 400, { error: 'в файлах нет tool.yaml' });
+
+    const repo = await createToolRepo(key.owner, { name, title, description, files });
+    await auditKey({ actor: key.owner, operation: 'forge.repo', allowed: true, reason: `создан ${repo.repo}, ключ ${key.prefix}` });
+    return json(res, 201, { ...repo, owner: key.owner });
+  } catch (e) {
+    await auditKey({ actor: key.owner, operation: 'forge.repo', allowed: false, reason: (e as Error).message });
+    return json(res, 502, { error: (e as Error).message });
+  }
+}
+
+
+/**
+ * Удаление репозитория тула владельцем с главной. Приходит подписанная личность (aud portal),
+ * как у остальных действий главной; кто решает за владельца — спрашиваем у гейтвея, как и он.
+ */
+async function forgeRepoDeleteApi(req: http.IncomingMessage, res: http.ServerResponse, name: string) {
+  if (!/^[a-z][a-z0-9]*(-[a-z0-9]+)*$/.test(name)) return json(res, 400, { error: 'недопустимое имя тула' });
+  const token = (req.headers['x-sandbox-identity'] as string | undefined) ?? '';
+  let who: { sub?: string; groups?: string[]; channel?: string };
+  try {
+    who = (await verify(token, 'portal')).payload as typeof who;
+  } catch {
+    return json(res, 401, { error: 'нужна подписанная личность с главной (вход через IdP)' });
+  }
+  if ((who.channel ?? 'web') !== 'web' || !who.sub) return json(res, 403, { error: 'удаление репозитория — действие человека в браузере' });
+  const groups = who.groups ?? [];
+  try {
+    const gw = await fetch(`${GATEWAY_URL}/v1/admin/tools`, { headers: { Authorization: `Bearer ${GATEWAY_TOKEN}` }, signal: AbortSignal.timeout(5000) });
+    if (!gw.ok) throw new Error(`гейтвей: ${gw.status}`);
+    const { tools } = (await gw.json()) as { tools: { name: string; owner: string; owners: string[] }[] };
+    const tool = tools.find((t) => t.name === name);
+    const owners = tool?.owners ?? [];
+    if (!groups.includes(ADMINS) && !owners.includes(who.sub)) {
+      await auditKey({ actor: who.sub, operation: 'forge.repo.delete', allowed: false, reason: `не владелец ${name} (${tool?.owner ?? 'не найден'})` });
+      return json(res, 403, { error: `удалить репозиторий ${name} может только его владелец (${tool?.owner ?? 'тул не найден'})` });
+    }
+    await deleteToolRepo(name);
+    await auditKey({ actor: who.sub, operation: 'forge.repo.delete', allowed: true, reason: `удалён platform/${name}` });
+    return json(res, 200, { deleted: `platform/${name}` });
+  } catch (e) {
+    return json(res, 502, { error: (e as Error).message });
+  }
+}
+
 
 /** Скрипт рабочей копии — по личному ключу: репозиторий закрыт, а пароля учётной записи на ноутбуке нет. */
 async function remoteApi(req: http.IncomingMessage, res: http.ServerResponse) {
@@ -459,11 +522,11 @@ async function keysApi(req: http.IncomingMessage, url: URL, res: http.ServerResp
   json(res, 405, { error: 'нельзя' });
 }
 
-async function readJson(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+async function readJson(req: http.IncomingMessage, max = 8000): Promise<Record<string, unknown>> {
   let raw = '';
   for await (const chunk of req) {
     raw += chunk;
-    if (raw.length > 8000) throw new Error('слишком большой запрос');
+    if (raw.length > max) throw new Error('слишком большой запрос');
   }
   return raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
 }
@@ -487,6 +550,8 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/callback') return void (await callback(req, url, res));
     if (url.pathname === '/keys' || url.pathname.startsWith('/keys/')) return void (await keysApi(req, url, res));
     if (url.pathname === '/forge/token' && req.method === 'POST') return void (await forgeApi(req, res));
+    if (url.pathname === '/forge/repo' && req.method === 'POST') return void (await forgeRepoApi(req, res));
+    if (url.pathname.startsWith('/forge/repo/') && req.method === 'DELETE') return void (await forgeRepoDeleteApi(req, res, url.pathname.slice('/forge/repo/'.length)));
     if (url.pathname === '/remote.sh' && req.method === 'GET') return void (await remoteApi(req, res));
     if (req.method === 'POST' && url.pathname === '/device/start') return void (await deviceStart(res));
     if (req.method === 'POST' && url.pathname === '/device/poll') return void (await devicePoll(req, res));

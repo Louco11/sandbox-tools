@@ -4,15 +4,17 @@
  * CI в Gitea только проверяет ветку (контракт допуска, типы) — без секретов и без Docker,
  * потому что workflow берётся из самой ветки и его может переписать кто угодно с правом пуша.
  * Деплоер ждёт зелёный CI по коммиту и выкатывает его своим кодом: charts/tool-base/deploy.ts
- * и Dockerfile — из образа деплоера (main на момент сборки стенда), из ветки берётся только дерево тулов и пакетов.
+ * и Dockerfile — из образа деплоера (main на момент сборки стенда), из репозитория берётся только дерево тула.
  *
- *   main        → прод всех тулов
- *   любая ветка → превью изменённых тулов <тул>--<ветка>
+ * Модель «репозиторий = тул»: деплоер находит тулы по topic `sandbox-tool` в Gitea.
+ *   main репозитория тула          → прод этого тула
+ *   ветка preview/<тул>            → превью <тул>--preview (одно на тул)
+ *   main монорепозитория платформы → публикация пакетов каркаса в npm-registry Gitea
  *
  * Итог пишется в Gitea статусом коммита «sandbox / deploy», лог — GET /deploys/<sha> (порт 18090 на localhost).
- * Ветку удалили — её превью отзываются в гейтвее, уборщик удаляет контейнеры.
- * Уведомления (через сервис уведомлений): выкатка упала — автору коммита и владельцам тулов; PR с зелёной выкаткой
- * ждёт одобрения — одобряющим; превью брошенной ветки убрано — автору ветки и владельцам тулов.
+ * Ветку превью удалили или забросили — превью отзывается в гейтвее; репозиторий удалили — отзывается и прод.
+ * Уведомления (через сервис уведомлений): выкатка упала — автору коммита и владельцу тула; PR с зелёной выкаткой
+ * ждёт одобрения — одобряющим; превью брошенной ветки убрано — автору ветки и владельцу тула.
  * Без npm-зависимостей: fetch, git, node:http.
  */
 import http from 'node:http';
@@ -21,11 +23,12 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFile
 import { join } from 'node:path';
 
 const GITEA_URL = process.env.GITEA_URL ?? 'http://gitea:3000';
-const REPO = 'platform/internal-tools';
+const REPO = 'platform/internal-tools'; // монорепозиторий платформы: только публикация пакетов каркаса
+const TOOL_TOPIC = 'sandbox-tool';
 const GITEA_AUTH = Buffer.from(`${process.env.GITEA_DEPLOYER_USER}:${process.env.GITEA_DEPLOYER_PASSWORD}`).toString('base64');
 const PUBLIC_URL = process.env.DEPLOYER_PUBLIC_URL ?? 'http://localhost:18090';
 const STATE_DIR = process.env.STATE_DIR ?? '/state';
-const WORK_DIR = process.env.WORK_DIR ?? '/work/repo';
+const WORK_ROOT = process.env.WORK_DIR ?? '/work';
 const DEPLOY_SCRIPT = join(import.meta.dirname, '..', '..', 'charts', 'tool-base', 'deploy.ts');
 const GATEWAY_URL = process.env.GATEWAY_URL ?? 'http://gateway:8080';
 const DEPLOY_TOKEN = process.env.GATEWAY_DEPLOY_TOKEN;
@@ -41,60 +44,73 @@ const CI_CONTEXT = 'tools / pipeline (push)';
 const DEPLOY_CONTEXT = 'sandbox / deploy';
 
 type State = 'waiting' | 'running' | 'success' | 'failure' | 'skipped';
-interface Deploy { sha: string; branch: string; state: State; started_at?: string; finished_at?: string; log: string }
+interface Deploy { sha: string; repo: string; branch: string; state: State; started_at?: string; finished_at?: string; log: string }
 
 const log = (event: Record<string, unknown>) => console.log(JSON.stringify({ at: new Date().toISOString(), ...event }));
 
-// ---------- состояние: какой коммит какой ветки уже обработан ------------------------------
+// ---------- состояние: какой коммит какой ветки какого репозитория уже обработан ------------------
 
 mkdirSync(join(STATE_DIR, 'deploys'), { recursive: true });
 const DONE_FILE = join(STATE_DIR, 'done.json');
 const done: Record<string, string> = existsSync(DONE_FILE) ? JSON.parse(readFileSync(DONE_FILE, 'utf8')) : {};
-const markDone = (branch: string, sha: string) => {
-  done[branch] = sha;
+// Старый формат (модель монорепозитория): ключ — просто ветка. Дописываем репозиторий платформы.
+for (const key of Object.keys(done)) {
+  if (!key.includes('/') || !key.includes(':')) {
+    done[`${REPO}:${key}`] = done[key]!;
+    delete done[key];
+  }
+}
+const markDone = (repo: string, branch: string, sha: string) => {
+  done[`${repo}:${branch}`] = sha;
   writeFileSync(DONE_FILE, JSON.stringify(done, null, 2));
 };
 const deployFile = (sha: string) => join(STATE_DIR, 'deploys', `${sha}.json`);
 const saveDeploy = (d: Deploy) => writeFileSync(deployFile(d.sha), JSON.stringify(d));
-const loadDeploy = (sha: string): Deploy | null => (existsSync(deployFile(sha)) ? JSON.parse(readFileSync(deployFile(sha), 'utf8')) : null);
+const loadDeploy = (sha: string): Deploy | null => (existsSync(deployFile(sha)) ? JSON.parse(readFileSync(deployFile(sha), 'utf8')) as Deploy : null);
 
 // ---------- Gitea -------------------------------------------------------------------------
 
-async function gitea<T>(path: string, body?: unknown): Promise<T> {
-  const res = await fetch(`${GITEA_URL}/api/v1/repos/${REPO}${path}`, {
+async function gitea<T>(path: string, body?: unknown, repo?: string): Promise<T> {
+  const res = await fetch(`${GITEA_URL}/api/v1${repo ? `/repos/${repo}` : ''}${path}`, {
     method: body ? 'POST' : 'GET',
     headers: { Authorization: `Basic ${GITEA_AUTH}`, 'Content-Type': 'application/json' },
     body: body ? JSON.stringify(body) : undefined,
   });
-  if (!res.ok) throw new Error(`Gitea ${path}: ${res.status} ${await res.text().catch(() => '')}`.trim());
+  if (!res.ok) throw new Error(`Gitea ${repo ?? ''}${path}: ${res.status} ${await res.text().catch(() => '')}`.trim());
   return (await res.json()) as T;
+}
+
+/** Тулы — репозитории с topic sandbox-tool. Деплоер видит те, куда его допустили при создании. */
+async function toolRepos(): Promise<string[]> {
+  const res = await gitea<{ data: { full_name: string }[] }>(`/repos/search?topic=${TOOL_TOPIC}&limit=100`);
+  return res.data.map((r) => r.full_name);
 }
 
 interface Branch { name: string; commit: { id: string; timestamp: string } }
 interface CombinedStatus { statuses: { context: string; status: string }[] | null }
 
-async function ciStatus(sha: string): Promise<string | null> {
-  const s = await gitea<CombinedStatus>(`/commits/${sha}/status`);
+async function ciStatus(repo: string, sha: string): Promise<string | null> {
+  const s = await gitea<CombinedStatus>(`/commits/${sha}/status`, undefined, repo);
   return s.statuses?.find((x) => x.context === CI_CONTEXT)?.status ?? null;
 }
 
-async function report(sha: string, state: 'pending' | 'success' | 'failure', description: string) {
-  await gitea(`/statuses/${sha}`, { state, context: DEPLOY_CONTEXT, description: description.slice(0, 250), target_url: `${PUBLIC_URL}/deploys/${sha}` })
-    .catch((e: Error) => log({ type: 'status_failed', sha, error: e.message }));
+async function report(repo: string, sha: string, state: 'pending' | 'success' | 'failure', description: string) {
+  await gitea(`/statuses/${sha}`, { state, context: DEPLOY_CONTEXT, description: description.slice(0, 250), target_url: `${PUBLIC_URL}/deploys/${sha}` }, repo)
+    .catch((e: Error) => log({ type: 'status_failed', repo, sha, error: e.message }));
 }
 
 // ---------- уведомления ---------------------------------------------------------------------
 
 /** Кому сообщать о коммите: логин автора в Gitea (если это человек) и его e-mail — справочник разберётся. */
-async function authorOf(sha: string): Promise<string[]> {
-  const c = await gitea<{ author: { login: string } | null; commit: { author: { email: string } } }>(`/git/commits/${sha}`).catch(() => null);
+async function authorOf(repo: string, sha: string): Promise<string[]> {
+  const c = await gitea<{ author: { login: string } | null; commit: { author: { email: string } } }>(`/git/commits/${sha}`, undefined, repo).catch(() => null);
   if (!c) return [];
   return [c.author && !SERVICE_USERS.has(c.author.login) ? c.author.login : null, c.commit.author.email].filter((x): x is string => !!x);
 }
 
-/** Владелец тула из выкачиваемого дерева (tool.yaml плоский — хватает регулярного выражения). */
-function ownerOf(tool: string): string | null {
-  const f = join(WORK_DIR, 'tools', tool, 'tool.yaml');
+/** Владелец тула из tool.yaml в корне его репозитория (манифест плоский — хватает регулярного выражения). */
+function ownerOf(repo: string): string | null {
+  const f = join(workDir(repo), 'tool.yaml');
   return existsSync(f) ? (readFileSync(f, 'utf8').match(/^owner:\s*([a-z][a-z0-9._-]+)/m)?.[1] ?? null) : null;
 }
 
@@ -115,19 +131,13 @@ async function notify(n: { to: string[]; event: string; key: string; subject: st
   }
 }
 
-/** Тулы, на которых выкатка упала: секции «▶ <тул>» лога, в которых есть «✗». */
-function failedTools(logText: string): string[] {
-  return logText.split(/^▶ /m).slice(1).filter((sec) => sec.includes('✗')).map((sec) => sec.split(/[\s\n]/)[0]!).filter(Boolean);
-}
-
 async function notifyFailure(d: Deploy): Promise<void> {
-  const tools = failedTools(d.log);
-  const owners = tools.map(ownerOf).filter((x): x is string => !!x);
+  const owner = d.repo === REPO ? null : ownerOf(d.repo);
   const reason = (d.log.match(/✗ (.+)/)?.[1] ?? 'ошибка').replace(/[\s:]+$/, '');
   await notify({
-    to: [...(await authorOf(d.sha)), ...owners, ...(d.branch === 'main' ? ['sandbox-admins'] : [])],
+    to: [...(await authorOf(d.repo, d.sha)), ...(owner ? [owner] : []), ...(d.branch === 'main' ? ['sandbox-admins'] : [])],
     event: 'deploy.failed', key: `deploy-failed:${d.sha}`, link: `${PUBLIC_URL}/deploys/${d.sha}`,
-    subject: `Выкатка ${d.branch === 'main' ? 'прода' : `ветки ${d.branch}`} упала${tools.length ? `: ${tools.join(', ')}` : ''}`,
+    subject: `Выкатка ${d.branch === 'main' ? 'прода' : `ветки ${d.branch}`} упала: ${d.repo}`,
     text: `Коммит ${d.sha.slice(0, 7)}: ${reason}. Полный лог — по ссылке; агенту — get_logs. ${d.branch === 'main' ? 'Прод остался на предыдущей версии.' : 'Превью не обновилось.'}`,
   });
 }
@@ -137,45 +147,50 @@ interface Review { state: string; stale?: boolean; dismissed?: boolean }
 const prNotified = new Set<string>();
 
 /** PR с зелёным CI и выкаткой превью, но без одобрения — одобряющим песочницы. На каждый новый коммит — заново. */
-async function notifyPendingPulls(): Promise<void> {
-  const pulls = await gitea<Pull[]>('/pulls?state=open&limit=50');
+async function notifyPendingPulls(repo: string): Promise<void> {
+  const pulls = await gitea<Pull[]>('/pulls?state=open&limit=50', undefined, repo);
   for (const p of pulls) {
-    const key = `pr:${p.number}:${p.head.sha}`;
-    if (prNotified.has(key) || done[p.head.ref] !== p.head.sha || loadDeploy(p.head.sha)?.state !== 'success') continue;
-    const reviews = await gitea<Review[]>(`/pulls/${p.number}/reviews`);
+    const key = `pr:${repo}:${p.number}:${p.head.sha}`;
+    if (prNotified.has(key) || done[`${repo}:${p.head.ref}`] !== p.head.sha || loadDeploy(p.head.sha)?.state !== 'success') continue;
+    const reviews = await gitea<Review[]>(`/pulls/${p.number}/reviews`, undefined, repo);
     const approved = reviews.some((r) => r.state === 'APPROVED' && !r.stale && !r.dismissed);
     const previews = [...(loadDeploy(p.head.sha)?.log ?? '').matchAll(/web: (\S+)/g)].map((m) => m[1]);
     if (approved || await notify({
       to: ['sandbox-approvers'], event: 'pr.waiting', key, link: p.html_url,
       subject: `PR #${p.number} ждёт одобрения: ${p.title}`,
-      text: `CI зелёный${previews.length ? `, превью: ${previews.join(' ')}` : ', превью у ветки нет (тулы не менялись)'}. Посмотрите, одобрите и влейте в Gitea — после мержа деплоер выкатит прод.`,
+      text: `CI зелёный${previews.length ? `, превью: ${previews.join(' ')}` : ', превью у ветки нет'}. Посмотрите, одобрите и влейте в Gitea — после мержа деплоер выкатит прод.`,
     })) prNotified.add(key);
   }
 }
 
 // ---------- выкатка -----------------------------------------------------------------------
 
-function git(args: string[]): void {
-  const r = spawnSync('git', ['-c', `http.extraHeader=Authorization: Basic ${GITEA_AUTH}`, ...args], { cwd: WORK_DIR, encoding: 'utf8' });
-  if (r.status !== 0) throw new Error(`git ${args[0]}: ${r.stderr.trim()}`);
+const workDir = (repo: string) => join(WORK_ROOT, repo.replaceAll('/', '--'));
+
+function git(repo: string, args: string[]): void {
+  const r = spawnSync('git', ['-c', `http.extraHeader=Authorization: Basic ${GITEA_AUTH}`, ...args], { cwd: workDir(repo), encoding: 'utf8' });
+  if (r.status !== 0) throw new Error(`git ${args[0]} (${repo}): ${r.stderr.trim()}`);
 }
 
-function checkout(sha: string): void {
-  if (!existsSync(join(WORK_DIR, '.git'))) {
-    mkdirSync(WORK_DIR, { recursive: true });
-    git(['init', '-q']);
-    git(['remote', 'add', 'origin', `${GITEA_URL}/${REPO}.git`]);
+function checkout(repo: string, sha: string): void {
+  const dir = workDir(repo);
+  if (!existsSync(join(dir, '.git'))) {
+    mkdirSync(dir, { recursive: true });
+    git(repo, ['init', '-q']);
+    git(repo, ['remote', 'add', 'origin', `${GITEA_URL}/${repo}.git`]);
   }
-  git(['fetch', '-q', '--prune', 'origin', '+refs/heads/*:refs/remotes/origin/*']);
-  git(['checkout', '-q', '-f', '--detach', sha]);
-  git(['clean', '-q', '-fdx']);
+  git(repo, ['fetch', '-q', '--prune', 'origin', '+refs/heads/*:refs/remotes/origin/*']);
+  git(repo, ['checkout', '-q', '-f', '--detach', sha]);
+  git(repo, ['clean', '-q', '-fdx']);
 }
 
 function runDeploy(d: Deploy): Promise<boolean> {
+  const tool = d.repo.split('/')[1]!;
+  const args = d.branch === 'main' ? [tool] : [tool, '--preview', d.branch];
   return new Promise((resolve) => {
-    const child = spawn('node', ['--disable-warning=ExperimentalWarning', DEPLOY_SCRIPT, '--changed'], {
-      cwd: WORK_DIR,
-      env: { ...process.env, DEPLOY_BRANCH: d.branch },
+    const child = spawn('node', ['--disable-warning=ExperimentalWarning', DEPLOY_SCRIPT, ...args], {
+      cwd: workDir(d.repo),
+      env: process.env,
     });
     const append = (chunk: Buffer) => {
       d.log += chunk.toString();
@@ -187,174 +202,185 @@ function runDeploy(d: Deploy): Promise<boolean> {
   });
 }
 
-async function process1(branch: string, sha: string): Promise<void> {
-  const ci = await ciStatus(sha);
+/** Монорепозиторий платформы: тулов в нём больше нет, из main публикуются только пакеты каркаса. */
+function runPublish(d: Deploy): Promise<boolean> {
+  return new Promise((resolve) => {
+    const child = spawn('node', [join(import.meta.dirname, 'publish-packages.ts')], {
+      cwd: workDir(REPO),
+      env: { ...process.env, WORK_DIR: workDir(REPO), NPM_CACHE_DIR: join(STATE_DIR, 'npm-cache') },
+    });
+    const append = (chunk: Buffer) => {
+      d.log += chunk.toString();
+      saveDeploy(d);
+    };
+    child.stdout.on('data', append);
+    child.stderr.on('data', append);
+    child.on('close', (code) => resolve(code === 0));
+  });
+}
+
+async function process1(repo: string, branch: string, sha: string): Promise<void> {
+  const ci = await ciStatus(repo, sha);
   if (ci === null || ci === 'pending') return; // CI ещё не закончил — вернёмся на следующем цикле
 
   if (ci !== 'success') {
-    saveDeploy({ sha, branch, state: 'skipped', finished_at: new Date().toISOString(), log: `CI: ${ci} — коммит не выкатывается\n` });
-    markDone(branch, sha);
-    log({ type: 'skipped', branch, sha, ci });
+    saveDeploy({ sha, repo, branch, state: 'skipped', finished_at: new Date().toISOString(), log: `CI: ${ci} — коммит не выкатывается\n` });
+    markDone(repo, branch, sha);
+    log({ type: 'skipped', repo, branch, sha, ci });
     return;
   }
 
-  const d: Deploy = { sha, branch, state: 'running', started_at: new Date().toISOString(), log: '' };
+  const d: Deploy = { sha, repo, branch, state: 'running', started_at: new Date().toISOString(), log: '' };
   saveDeploy(d);
-  await report(sha, 'pending', `выкатка ${branch === 'main' ? 'прода' : 'превью'}…`);
-  log({ type: 'deploy_started', branch, sha });
+  await report(repo, sha, 'pending', `выкатка ${branch === 'main' ? 'прода' : 'превью'}…`);
+  log({ type: 'deploy_started', repo, branch, sha });
 
   let ok = false;
   try {
-    checkout(sha);
-    ok = await runDeploy(d);
+    checkout(repo, sha);
+    ok = repo === REPO ? await runPublish(d) : await runDeploy(d);
   } catch (e) {
     d.log += `\n✗ ${(e as Error).message}\n`;
   }
   d.state = ok ? 'success' : 'failure';
   d.finished_at = new Date().toISOString();
   saveDeploy(d);
-  markDone(branch, sha);
+  markDone(repo, branch, sha);
 
   const urls = [...d.log.matchAll(/web: (\S+)/g)].map((m) => m[1]);
-  const summary = ok ? (urls.length ? urls.join(' ') : 'тулы не менялись') : (d.log.match(/✗ (.+)/)?.[1] ?? 'ошибка');
-  await report(sha, ok ? 'success' : 'failure', summary);
-  log({ type: 'deploy_finished', branch, sha, state: d.state });
+  const summary = ok ? (urls.length ? urls.join(' ') : repo === REPO ? 'пакеты каркаса опубликованы' : 'готово') : (d.log.match(/✗ (.+)/)?.[1] ?? 'ошибка');
+  await report(repo, sha, ok ? 'success' : 'failure', summary);
+  log({ type: 'deploy_finished', repo, branch, sha, state: d.state });
   if (!ok) await notifyFailure(d);
 }
 
-// ---------- превью удалённых веток ----------------------------------------------------------
+// ---------- отзыв превью и прода -------------------------------------------------------------
 
-/**
- * Ветку удалили (например, после мержа) или забросили (нет коммитов PREVIEW_STALE_DAYS) — её превью больше
- * никто не посмотрит. Отзываем их в гейтвее,
- * токены перестают работать сразу, уборщик удаляет контейнеры и образы. Какие инстансы у ветки —
- * из логов её выкаток: «допуск: … инстанс <имя>, …».
- */
-/**
- * Ветка превью удалена. Штатно её удаляет автоуборка после мержа PR — это ожидаемо, молчим. Но удалить
- * ветку `preview/<тул>` может и чужой бот (У2: у ботов repo-write), тогда владелец лишается превью бесшумно.
- * Отличаем: если у ветки был смерженный PR — штатно; иначе удаление в обход, и владельца надо предупредить.
- */
-const mergedByBranch = new Map<string, number>();
-async function wasMerged(branch: string): Promise<boolean> {
-  const pulls = await gitea<Array<Pull & { merged: boolean }>>('/pulls?state=closed&limit=50').catch(() => [] as Array<Pull & { merged: boolean }>);
-  for (const p of pulls) if (p.head.ref === branch && p.merged) mergedByBranch.set(branch, p.number);
-  return mergedByBranch.has(branch);
+async function revoke(instance: string, reason: string): Promise<boolean> {
+  const res = await fetch(`${GATEWAY_URL}/v1/admin/tools/${instance}/revoke`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${DEPLOY_TOKEN}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ reason }),
+  });
+  // 404 — уже отозван или удалён: цель достигнута.
+  if (!res.ok && res.status !== 404) {
+    log({ type: 'revoke_failed', instance, status: res.status });
+    return false;
+  }
+  log({ type: 'revoked', instance, reason });
+  return true;
 }
 
-async function dropGoneBranches(alive: Set<string>, why: (branch: string) => string, stale: Map<string, string>): Promise<void> {
-  const instancesOf = (d: Deploy) => [...d.log.matchAll(/инстанс (\S+?--\S+?),/g)].map((m) => m[1]!);
-  const byBranch = new Map<string, { files: string[]; instances: Set<string> }>();
-  // Все ветки preview/* выкатываются в общие <тул>--preview: инстанс живой ветки не трогаем.
-  const inUse = new Set<string>();
+/**
+ * У репозитория тула детерминированные инстансы: прод <тул> и превью <тул>--preview.
+ * Ветку превью удалили или забросили — превью отзываем; репозиторий исчез — отзываем и прод.
+ * Легаси монорепозитория (превью <тул>--<ветка> из старой модели) разбираем по логам выкаток.
+ */
+async function dropGone(repo: string, alive: Set<string>, stale: Map<string, string>): Promise<void> {
+  const tool = repo.split('/')[1]!;
+  const previewBranch = `preview/${tool}`;
+  if (!alive.has(previewBranch) && done[`${repo}:${previewBranch}`]) {
+    if (await revoke(`${tool}--preview`, stale.has(previewBranch)
+      ? `ветка ${previewBranch} без коммитов ${PREVIEW_STALE_DAYS} дн. — брошена`
+      : `ветка ${previewBranch} удалена`)) {
+      const head = stale.get(previewBranch);
+      if (head) {
+        const owner = ownerOf(repo);
+        await notify({
+          to: [...(await authorOf(repo, head)), ...(owner ? [owner] : [])],
+          event: 'preview.dropped', key: `preview-dropped:${repo}:${head}`, link: `${GITEA_PUBLIC}/${repo}/src/branch/${previewBranch}`,
+          subject: `Превью ${tool}--preview убрано: ${PREVIEW_STALE_DAYS} дн. без коммитов`,
+          text: 'Ветка осталась — новый коммит выкатит превью заново. Не нужна — удалите ветку.',
+        });
+      }
+      delete done[`${repo}:${previewBranch}`];
+      writeFileSync(DONE_FILE, JSON.stringify(done, null, 2));
+    }
+  }
+}
+
+/** Репозиторий тула исчез из Gitea (удалили) — его прод и превью больше не должны работать. */
+async function dropGoneRepos(alive: Set<string>): Promise<void> {
+  const known = new Set<string>();
+  for (const key of Object.keys(done)) {
+    const repo = key.slice(0, key.indexOf(':'));
+    if (repo !== REPO) known.add(repo);
+  }
   for (const f of readdirSync(join(STATE_DIR, 'deploys'))) {
     const d = JSON.parse(readFileSync(join(STATE_DIR, 'deploys', f), 'utf8')) as Deploy;
-    if (d.branch === 'main') continue;
-    if (alive.has(d.branch)) {
-      for (const i of instancesOf(d)) inUse.add(i);
-      continue;
-    }
-    const entry = byBranch.get(d.branch) ?? { files: [], instances: new Set() };
+    if (d.repo && d.repo !== REPO) known.add(d.repo);
+  }
+  for (const repo of known) {
+    if (alive.has(repo)) continue;
+    const tool = repo.split('/')[1]!;
+    await revoke(tool, `репозиторий ${repo} удалён`);
+    await revoke(`${tool}--preview`, `репозиторий ${repo} удалён`);
+  }
+}
+
+/** Превью старой модели монорепозитория: инстансы <тул>--<ветка> из логов выкаток. */
+async function dropLegacyPreviews(): Promise<void> {
+  const branches = await gitea<Branch[]>('/branches?limit=100', undefined, REPO).catch(() => [] as Branch[]);
+  const alive = new Set(branches.map((b) => b.name));
+  const instancesOf = (d: Deploy) => [...d.log.matchAll(/инстанс (\S+?--\S+?),/g)].map((m) => m[1]!);
+  const byBranch = new Map<string, { files: string[]; instances: Set<string> }>();
+  for (const f of readdirSync(join(STATE_DIR, 'deploys'))) {
+    const d = JSON.parse(readFileSync(join(STATE_DIR, 'deploys', f), 'utf8')) as Deploy;
+    if (d.repo !== REPO || d.branch === 'main' || !d.branch || alive.has(d.branch)) continue;
+    const entry = byBranch.get(d.branch) ?? { files: [], instances: new Set<string>() };
     entry.files.push(f);
     for (const i of instancesOf(d)) entry.instances.add(i);
     byBranch.set(d.branch, entry);
   }
-
   for (const [branch, { files, instances }] of byBranch) {
     let ok = true;
-    for (const instance of [...instances].filter((i) => !inUse.has(i))) {
-      const res = await fetch(`${GATEWAY_URL}/v1/admin/tools/${instance}/revoke`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${DEPLOY_TOKEN}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ reason: why(branch) }),
-      });
-      // 404 — уже отозван или удалён: цель достигнута.
-      if (!res.ok && res.status !== 404) {
-        ok = false;
-        log({ type: 'preview_revoke_failed', branch, instance, status: res.status });
-      }
-    }
-    if (!ok) continue; // повторим на следующем цикле
+    for (const instance of instances) ok = (await revoke(instance, `ветка ${branch} монорепозитория удалена (старая модель)`)) && ok;
+    if (!ok) continue;
     for (const f of files) unlinkSync(join(STATE_DIR, 'deploys', f));
-    delete done[branch];
+    delete done[`${REPO}:${branch}`];
     writeFileSync(DONE_FILE, JSON.stringify(done, null, 2));
-    log({ type: 'previews_dropped', branch, reason: why(branch), instances: [...instances] });
-    const tools = [...new Set([...instances].map((i) => i.split('--')[0]!))];
-    const owners = tools.map(ownerOf).filter((x): x is string => !!x);
-    const head = stale.get(branch);
-    if (head && instances.size) {
-      // Брошена: 7 дней без коммитов — говорим автору и владельцу.
-      await notify({
-        to: [...(await authorOf(head)), ...owners],
-        event: 'preview.dropped', key: `preview-dropped:${branch}:${head}`, link: `${GITEA_PUBLIC}/${REPO}/src/branch/${branch}`,
-        subject: `Превью ветки ${branch} убрано: ${PREVIEW_STALE_DAYS} дн. без коммитов`,
-        text: `Убраны: ${[...instances].join(', ')}. Ветка осталась — новый коммит выкатит превью заново. Не нужна — удалите ветку.`,
-      });
-    } else if (!head && instances.size && !(await wasMerged(branch))) {
-      // Ветку удалили не после мержа — превью снято в обход владельца (У2). Не молчим: говорим владельцу.
-      await notify({
-        to: owners.length ? owners : ['sandbox-admins'],
-        event: 'preview.deleted', key: `preview-deleted:${branch}`, link: `${GITEA_PUBLIC}/${REPO}`,
-        subject: `Превью ${tools.join(', ')} снято: ветку ${branch} удалили`,
-        text: `Убраны: ${[...instances].join(', ')}. PR по этой ветке не мержился — ветку удалили вручную. `
-          + `Если это не вы, скажите администратору: удалить ветку превью может любой бот-разработчик. `
-          + `Вернуть превью — deploy_preview заново.`,
-      });
-    }
+    log({ type: 'legacy_previews_dropped', branch, instances: [...instances] });
   }
 }
 
 async function sweep(): Promise<void> {
-  const branches = await gitea<Branch[]>('/branches?limit=100');
-  const existing = new Set(branches.map((b) => b.name));
+  // Монорепозиторий платформы: main → публикация пакетов каркаса.
+  const main = await gitea<Branch>('/branches/main', undefined, REPO);
+  if (done[`${REPO}:main`] !== main.commit.id) await process1(REPO, 'main', main.commit.id);
+
+  // Тулы: репозитории с topic sandbox-tool.
+  const repos = await toolRepos();
+  await dropGoneRepos(new Set(repos));
   const staleBefore = Date.now() - PREVIEW_STALE_DAYS * 86_400_000;
-  const fresh = (b: Branch) => b.name === 'main' || new Date(b.commit.timestamp).getTime() > staleBefore;
-  const alive = new Set(branches.filter(fresh).map((b) => b.name));
-  const stale = new Map(branches.filter((b) => !fresh(b)).map((b) => [b.name, b.commit.id]));
-  await dropGoneBranches(alive, (branch) =>
-    existing.has(branch) ? `ветка ${branch} без коммитов ${PREVIEW_STALE_DAYS} дн. — брошена` : `ветка ${branch} удалена`, stale);
-  // main первым: прод важнее превью.
-  branches.sort((a, b) => Number(b.name === 'main') - Number(a.name === 'main'));
-  for (const b of branches) {
-    if (!alive.has(b.name) || done[b.name] === b.commit.id) continue;
-    await process1(b.name, b.commit.id);
+  for (const repo of repos) {
+    const tool = repo.split('/')[1]!;
+    const branches = await gitea<Branch[]>('/branches?limit=100', undefined, repo);
+    const wanted = branches.filter((b) => b.name === 'main' || b.name === `preview/${tool}`);
+    const alive = new Set(wanted.filter((b) => b.name === 'main' || new Date(b.commit.timestamp).getTime() > staleBefore).map((b) => b.name));
+    const stale = new Map(wanted.filter((b) => !alive.has(b.name)).map((b) => [b.name, b.commit.id]));
+    await dropGone(repo, alive, stale);
+    wanted.sort((a, b) => Number(b.name === 'main') - Number(a.name === 'main'));
+    for (const b of wanted) {
+      if (!alive.has(b.name) || done[`${repo}:${b.name}`] === b.commit.id) continue;
+      await process1(repo, b.name, b.commit.id);
+    }
+    await notifyPendingPulls(repo).catch((e: Error) => log({ type: 'pulls_check_failed', repo, error: e.message }));
   }
-  await notifyPendingPulls().catch((e: Error) => log({ type: 'pulls_check_failed', error: e.message }));
+  await dropLegacyPreviews().catch((e: Error) => log({ type: 'legacy_cleanup_failed', error: e.message }));
 }
 
 // ---------- лог выкатки для агента и человека (только чтение) ---------------------------
 
-// Логи тула содержат логины людей и ошибки с данными, поэтому отдаём их не всякому, у кого есть учётка Gitea
-// (У1), а только тому, кому этот тул открыт: владельцу, одобряющим и администратору песочницы. Проверяет
-// гейтвей (тем же canUse, что пускает в сам тул), деплоер лишь спрашивает.
-const authCache = new Map<string, { at: number; login: string }>();
-async function giteaLogin(header: string | undefined): Promise<string | null> {
-  if (!header?.startsWith('Basic ')) return null;
-  const hit = authCache.get(header);
-  if (hit && hit.at > Date.now()) return hit.login;
+// Логи тула — для get_logs агента, в том числе с другого устройства. Только по учётке Gitea: логи тулов
+// содержат логины людей и ошибки с данными. Проверка — запрос к Gitea с теми же Basic-учётными данными.
+const authCache = new Map<string, number>();
+async function giteaUser(header: string | undefined): Promise<boolean> {
+  if (!header?.startsWith('Basic ')) return false;
+  if ((authCache.get(header) ?? 0) > Date.now()) return true;
   const res = await fetch(`${GITEA_URL}/api/v1/user`, { headers: { Authorization: header } }).catch(() => null);
-  if (!res?.ok) return null;
-  const login = (await res.json().catch(() => null) as { login?: string } | null)?.login ?? null;
-  if (login) authCache.set(header, { at: Date.now() + 60_000, login });
-  return login;
-}
-
-// Бот человека называется <логин>-agent (шаг Б6): за логами стоит его человек, его и спрашиваем у гейтвея.
-const humanOf = (login: string) => (login.endsWith('-agent') ? login.slice(0, -'-agent'.length) : login);
-
-const accessCache = new Map<string, { at: number; ok: boolean }>();
-async function mayReadLogs(login: string, instance: string): Promise<boolean> {
-  // Инстанс превью <тул>--<ветка>: доступ решается по самому тулу, как и в гейтвее.
-  const tool = instance.split('--')[0]!;
-  const human = humanOf(login);
-  const key = `${human}\u0000${tool}`;
-  const hit = accessCache.get(key);
-  if (hit && hit.at > Date.now()) return hit.ok;
-  const url = `${GATEWAY_URL}/v1/admin/access-check?instance=${encodeURIComponent(tool)}&login=${encodeURIComponent(human)}&channel=mcp`;
-  const res = await fetch(url, { headers: { Authorization: `Bearer ${DEPLOY_TOKEN}` } }).catch(() => null);
-  const ok = res?.ok ? ((await res.json().catch(() => ({}))) as { allowed?: boolean }).allowed === true : false;
-  accessCache.set(key, { at: Date.now() + 30_000, ok });
-  return ok;
+  if (!res?.ok) return false;
+  authCache.set(header, Date.now() + 60_000);
+  return true;
 }
 
 function toolLogs(instance: string, lines: number): { state: string; logs: string } | null {
@@ -378,13 +404,8 @@ http
     const url = new URL(req.url ?? '/', 'http://deployer');
     const logsMatch = url.pathname.match(/^\/logs\/([a-z0-9][a-z0-9-]{0,80})$/);
     if (logsMatch) {
-      const login = await giteaLogin(req.headers.authorization);
-      if (!login) {
+      if (!(await giteaUser(req.headers.authorization))) {
         json(401, { error: 'unauthorized', message: 'нужна учётная запись Gitea (Basic)' });
-        return;
-      }
-      if (!(await mayReadLogs(login, logsMatch[1]!))) {
-        json(403, { error: 'forbidden', message: `логи тула ${logsMatch[1]} видит только тот, кому он открыт (владелец, одобряющие, администратор)` });
         return;
       }
       const lines = Math.min(Math.max(Number(url.searchParams.get('lines')) || 100, 10), 500);
@@ -413,7 +434,7 @@ http
   })
   .listen(8080);
 
-log({ type: 'started', poll_seconds: POLL_MS / 1000, handled_branches: Object.keys(done).length });
+log({ type: 'started', poll_seconds: POLL_MS / 1000, handled: Object.keys(done).length });
 const loop = async () => {
   await sweep().catch((e: Error) => log({ type: 'error', error: e.message }));
   setTimeout(loop, POLL_MS);

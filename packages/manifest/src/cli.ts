@@ -1,14 +1,17 @@
+#!/usr/bin/env node
 /**
  * Контракт допуска в CI. Роняет сборку, если хоть один тул нарушает правила контура.
  *
- *   node packages/manifest/src/cli.ts              все тулы
+ *   node packages/manifest/src/cli.ts              все тулы (монорепозиторий платформы)
  *   node packages/manifest/src/cli.ts <tool> ...   выбранные
+ *   sandbox-manifest                               standalone-репозиторий тула (npm-пакет @sandbox/manifest)
  */
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { loadRegistry } from './registry.ts';
 import { loadDirectory } from './directory.ts';
 import { parseManifestYaml } from './manifest.ts';
+import { resolveRegistryPaths } from './paths.ts';
 
 // Прямой путь к данным или в обход изоляции. Сеть и так закрыта; эта проверка
 // нужна, чтобы агент узнал о нарушении сразу и с объяснением, а не по таймауту в рантайме.
@@ -33,7 +36,8 @@ function sourceFiles(dir: string): string[] {
 }
 
 function checkTool(root: string, tool: string, registry: ReturnType<typeof loadRegistry>): Problem[] {
-  const dir = join(root, 'tools', tool);
+  // standalone-репозиторий: tool === '.', тул — сам корень. Монорепозиторий: tools/<tool>.
+  const dir = tool === '.' ? root : join(root, 'tools', tool);
   const manifestPath = join(dir, 'tool.yaml');
   const problems: Problem[] = [];
   const rel = (p: string) => relative(root, p);
@@ -43,7 +47,7 @@ function checkTool(root: string, tool: string, registry: ReturnType<typeof loadR
   const result = parseManifestYaml(readFileSync(manifestPath, 'utf8'), registry);
   if (!result.ok) {
     for (const e of result.errors) problems.push({ file: rel(manifestPath), message: `${e.path}: ${e.message}` });
-  } else if (result.manifest.name !== tool) {
+  } else if (tool !== '.' && result.manifest.name !== tool) {
     problems.push({ file: rel(manifestPath), message: `name «${result.manifest.name}» не совпадает с папкой tools/${tool}` });
   }
 
@@ -74,21 +78,18 @@ function checkTool(root: string, tool: string, registry: ReturnType<typeof loadR
 }
 
 const root = process.cwd();
-// Контракт допуска смотрит на тот же реестр, что и гейтвей: со включённым демо-слоем — вместе с ним.
-const registry = loadRegistry(
-  join(root, 'registry', 'sources.yaml'),
-  process.env.SANDBOX_DEMO === '1' ? join(root, 'registry', 'demo', 'sources.yaml') : undefined,
-);
+const registryPaths = resolveRegistryPaths(root);
+const registry = loadRegistry(registryPaths.sources);
 // Справочник сотрудников: сломанный гейтвей не применит — ловим раньше, в CI.
 try {
-  loadDirectory(join(root, 'registry', 'directory.yaml'));
+  loadDirectory(registryPaths.directory);
 } catch (e) {
-  console.log(`✗ registry/directory.yaml: ${(e as Error).message}`);
+  console.log(`✗ ${registryPaths.directory}: ${(e as Error).message}`);
   process.exit(1);
 }
 const all = existsSync(join(root, 'tools'))
   ? readdirSync(join(root, 'tools'), { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name)
-  : [];
+  : existsSync(join(root, 'tool.yaml')) ? ['.'] : [];
 const selected = process.argv.slice(2);
 const tools = selected.length ? selected : all;
 

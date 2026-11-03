@@ -26,7 +26,7 @@ import {
   setToolAccess, toolAccess, toolMeta, toolRequests,
   type AccessRequest, type Local, type ToolAccess, type ToolMeta,
 } from './data.ts';
-import { extendInstance, openRemovalPr, revokeInstance, type Person } from './actions.ts';
+import { extendInstance, deleteToolRepo, revokeInstance, type Person } from './actions.ts';
 import { render as renderDev } from './pages/dev.ts';
 import { renderCatalog } from './pages/catalog.ts';
 import { renderTool } from './pages/tool.ts';
@@ -130,7 +130,7 @@ async function adminAction(path: string, identity: string, cookie: string, f: UR
 
 const ACTIONS: Record<string, (actor: Person, form: URLSearchParams) => Promise<string>> = {
   '/revoke': (a, f) => revokeInstance(a, f.get('instance') ?? ''),
-  '/remove-code': (a, f) => openRemovalPr(a, f.get('tool') ?? ''),
+  '/remove-code': (a, f) => deleteToolRepo(a, f.get('tool') ?? ''),
   '/extend': (a, f) => extendInstance(a, f.get('instance') ?? ''),
 };
 
@@ -205,9 +205,10 @@ async function page(url: URL, actor: string | null, me?: { actor: string; groups
   const tool = path.match(/^\/tools\/([^/]+)$/)?.[1];
   if (tool) {
     if (!TOOL.test(tool)) return null;
-    const [gw, main, reg, repo, act, meta, head] = await Promise.all([
-      settle(gatewayTools()), settle(mainTools()), settle(registry()), settle(repoState()), settle(activity(tool)),
-      toolMeta(tool), settle(mainHead()),
+    const repo = `platform/${tool}`;
+    const [gw, main, reg, repoStateOfTool, act, meta, head] = await Promise.all([
+      settle(gatewayTools()), settle(mainTools()), settle(registry()), settle(repoState(repo)), settle(activity(tool)),
+      toolMeta(tool), settle(mainHead(repo)),
     ]);
     // Последние события — тем же запросом, что и страница активности: на карточке их пять (П4).
     const last = await settle(events(identity, new URLSearchParams({ tool, days: '30', limit: '5', people: '1' })));
@@ -225,8 +226,8 @@ async function page(url: URL, actor: string | null, me?: { actor: string; groups
       access, mayManage, allowed, requests, myRequest,
       name: tool, t: all.find((t) => t.name === tool), m: ok(main, new Map()).get(tool), meta, registry: ok(reg, null),
       previews: all.filter((t) => t.name.startsWith(`${tool}--`) && !t.revoked_at),
-      branches: ok(repo, { branches: [], merged: [], pulls: [] }).branches.filter((b) => b.tools.includes(tool)),
-      activity: act, last, deploy, actor, notice, problem, errors: errs(gw, main, reg, repo),
+      branches: ok(repoStateOfTool, { branches: [], merged: [], pulls: [] }).branches,
+      activity: act, last, deploy, actor, notice, problem, errors: errs(gw, main, reg, repoStateOfTool),
     });
   }
 

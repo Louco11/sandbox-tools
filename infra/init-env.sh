@@ -11,13 +11,12 @@ ensure() {
 }
 
 # Часовой пояс стенда — для времени на главной (по умолчанию — пояс хоста).
-# Системы стенда (базы и коннекторы своих источников) — в отдельном файле compose, если он есть.
-[ -f docker-compose.stand.yml ] && ensure COMPOSE_FILE "docker-compose.yml:docker-compose.stand.yml"
-
 ensure SANDBOX_TZ "$( (readlink /etc/localtime 2>/dev/null || true) | sed -n 's|.*zoneinfo/||p' | grep . || cat /etc/timezone 2>/dev/null || echo UTC)"
 
 ensure GITEA_ADMIN_USER sandbox-admin
 ensure GITEA_ADMIN_PASSWORD "$(secret 12)"
+# Без SECRET_KEY Gitea ломает OAuth client secret → SSO «Invalid client credentials».
+ensure GITEA_SECRET_KEY "$(secret 32)"
 ensure RUNNER_REGISTRATION_TOKEN "$(secret 20)"
 # Агенты пушат ветки и открывают PR под своей учётной записью; в main — только через PR, одобренный человеком.
 ensure GITEA_AGENT_USER sandbox-agent
@@ -49,6 +48,8 @@ ensure PG_PASTRY_ORDER_CREATE_PASSWORD "$(secret)"
 ensure PG_PASTRY_ORDER_UPDATE_PASSWORD "$(secret)"
 ensure PG_PASTRY_ORDER_START_BAKING_PASSWORD "$(secret)"
 ensure PG_GATEWAY_PASSWORD "$(secret)"
+ensure PG_GITEA_PASSWORD "$(secret)"
+ensure PG_KEYCLOAK_PASSWORD "$(secret)"
 ensure PG_IDENTITY_PASSWORD "$(secret)"   # личные ключи MCP: своя схема, данных источников не видит
 
 ensure GATEWAY_JWT_SECRET "$(secret 32)"
@@ -70,19 +71,6 @@ ensure NOTIFY_DEPLOYER_TOKEN "$(secret 24)"
 ensure NOTIFY_PORTAL_TOKEN "$(secret 24)"    # главная: входящие человека
 # Деплоер читает репозиторий и пишет статус выкатки коммита.
 # Вход в Gitea через тот же IdP (шаг Б6): клиент конфиденциальный, секрет живёт только на сервере.
-# Источник «Автопарк»: своя база и токен коннектора (шаг «подключение источника»).
-ensure CARS_DB_PASSWORD "$(secret)"
-ensure CARS_READ_PASSWORD "$(secret)"
-ensure CONNECTOR_CARS_TOKEN "$(secret 20)"
-ensure CONNECTOR_HOLST_TOKEN "$(secret 20)"
-ensure CONNECTOR_PETSTORE_TOKEN "$(secret 20)"
-# Petstore — публичный demo API. Holst MCP на хосте: 127.0.0.1:47641 → контейнер ходит через holst-proxy.
-ensure PETSTORE_API_URL "https://petstore.swagger.io/v2"
-ensure PETSTORE_API_TOKEN "special-key"
-ensure HOLST_MCP_URL "http://holst-proxy/mcp"
-# HOLST_MCP_URL=  (пусто) — фикстура вместо живого Holst
-# Портал просит у сервиса личности доступ к репозиторию от имени человека, нажавшего кнопку (Ч5).
-ensure IDENTITY_PORTAL_TOKEN "$(secret 20)"
 ensure GITEA_OIDC_SECRET "$(secret 24)"
 ensure GITEA_DEPLOYER_USER sandbox-deployer
 ensure GITEA_DEPLOYER_PASSWORD "$(secret 16)"

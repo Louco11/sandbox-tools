@@ -13,11 +13,11 @@ const code = (text: string) => `<pre class="pt-code">${esc(text)}</pre>`;
 /** Инструменты сервера `sandbox`: то же, что агент увидит у себя, теми же именами. */
 const TOOLS: [string, string][] = [
   ['list_sources', 'какие источники и права записи одобрены — из них и собирается тул'],
-  ['scaffold_tool', 'скелет тула: tool.yaml, действия, интерфейс; манифест сразу проверяется по реестру'],
+  ['scaffold_tool', 'новый репозиторий тул в Gitea из шаблона: tool.yaml, действия, интерфейс, CI; манифест сразу проверяется по реестру'],
   ['validate_manifest', 'проверка допуска: источники из реестра, срок в пределах лимита, круг доступа не шире источника'],
   ['deploy_preview', 'выкатить превью и получить ссылку, которую можно открыть и потрогать'],
   ['get_logs', 'логи тула и последней выкатки, если что-то не работает'],
-  ['open_pull_request', 'PR в main: смотрите, одобряете и мержите вы — агент не может'],
+  ['open_pull_request', 'PR в main репозитория тула: смотрите, одобряете и мержите вы — агент не может'],
   ['scaffold_connector, validate_connector', 'отдельная задача: подключение новой системы как источника'],
 ];
 
@@ -63,7 +63,8 @@ export function renderNewTool(p: { actor: string | null; tools: number }): strin
   const what = `<div class="sx-card pt-tool"><div class="pt-head"><h2>Что агент сможет делать</h2>
       <span class="sx-muted">инструменты сервера <code>sandbox</code></span></div>
     <ul class="pt-list pt-defs">${TOOLS.map(([name, text]) => `<li><code>${esc(name)}</code><span class="sx-muted">${esc(text)}</span></li>`).join('')}</ul>
-    <div class="sx-muted" style="margin-top:8px">У этого сервера нет доступа к данным и нет служебных токенов
+    <div class="sx-muted" style="margin-top:8px">Каждый тул — свой репозиторий <code>platform/&lt;тул&gt;</code> в Gitea: защищённый
+      main, ветка превью, PR мержит человек. У этого сервера нет доступа к данным и нет служебных токенов
       гейтвея: он только готовит код и просит выкатку. Превью выкатывает деплоер после зелёного CI — тех же
       проверок, что и для любого коммита.</div></div>`;
 

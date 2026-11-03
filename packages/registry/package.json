@@ -1,0 +1,16 @@
+{
+  "name": "@sandbox/registry",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Снимок реестра источников (registry/*.yaml) для CI standalone-репозиториев тулов. Публикуется деплоером из main.",
+  "exports": {
+    ".": "./index.js"
+  },
+  "types": "./index.d.ts",
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "sources.yaml",
+    "directory.yaml"
+  ]
+}

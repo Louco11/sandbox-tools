@@ -4,7 +4,13 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "@sandbox/sdk": "*",
-    "@sandbox/ui-kit": "*"
+    "@sandbox/sdk": "latest",
+    "@sandbox/ui-kit": "latest",
+    "preact": "^10.29.8"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.3",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2"
   }
 }

@@ -1,0 +1,31 @@
+# Боевые сервисы для сервера (шаг Ш2 и далее). Включается через COMPOSE_FILE в .env рядом с TLS-слоем:
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.stand.yml:docker-compose.tls.yml:docker-compose.server.yml
+# Локальный стенд без этого файла работает по-прежнему: Keycloak в быстром start-dev с файловой БД.
+services:
+  # Keycloak в production-режиме: реалм, клиенты и сессии — в Postgres (база keycloak), а не в файле тома.
+  keycloak:
+    command: ["start", "--optimized=false"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak
+      KC_DB_USERNAME: keycloak_service
+      KC_DB_PASSWORD: ${PG_KEYCLOAK_PASSWORD:?run make env}
+    networks: [tools, control, data]
+
+  # Gitea в боевом режиме: метаданные (пользователи, PR, статусы) — в Postgres, а не в sqlite файле тома.
+  # На новом сервере база пустая — Gitea провижинится с нуля (bootstrap). Переезд существующей Gitea с sqlite
+  # на Postgres — это миграция, тумблером не делается.
+  gitea:
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      GITEA__database__DB_TYPE: postgres
+      GITEA__database__HOST: postgres:5432
+      GITEA__database__NAME: gitea
+      GITEA__database__USER: gitea_service
+      GITEA__database__PASSWD: ${PG_GITEA_PASSWORD:?run make env}
+    networks: [ci, control, tools, data]

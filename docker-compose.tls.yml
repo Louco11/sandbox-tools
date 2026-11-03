@@ -1,0 +1,40 @@
+# TLS-слой для сервера (шаг Ш1). Включается через COMPOSE_FILE в .env вместе с базой:
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.tls.yml   (плюс docker-compose.stand.yml, если есть)
+# и переменными в .env:
+#   SANDBOX_SCHEME=https   SANDBOX_PORT_SUFFIX=   SANDBOX_BIND=0.0.0.0   SANDBOX_DOMAIN=<домен>  SANDBOX_HOST=<хост>
+#   SANDBOX_GITEA_SCHEME=https  SANDBOX_GITEA_HOST=git.<домен>  SANDBOX_GITEA_SUFFIX=
+# Сертификаты — в infra/tls/ (make tls-cert для самоподписанного; на сервере — от ИБ/ACME).
+#
+# Локальный стенд без этого файла работает по-прежнему на HTTP:18000 — TLS ничего не меняет по умолчанию.
+services:
+  traefik:
+    command:
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --providers.docker.network=sandbox_tools
+      - --providers.file.directory=/tls
+      - --providers.file.watch=true
+      - --entrypoints.web.address=:80
+      # Весь HTTP — редиректом на HTTPS.
+      - --entrypoints.web.http.redirections.entrypoint.to=websecure
+      - --entrypoints.web.http.redirections.entrypoint.scheme=https
+      - --entrypoints.websecure.address=:443
+      # TLS по умолчанию для websecure: роутерам не нужен свой .tls-лейбл.
+      - --entrypoints.websecure.http.tls=true
+      - --api.dashboard=true
+    ports:
+      - "${SANDBOX_BIND:-127.0.0.1}:443:443"
+      - "${SANDBOX_BIND:-127.0.0.1}:80:80"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./infra/tls:/tls:ro
+
+  # Gitea за Traefik на git.<домен>, чтобы у него тоже был TLS (в базе он открыт напрямую на :13000).
+  gitea:
+    networks: [ci, control, tools]
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: sandbox_tools
+      traefik.http.routers.gitea.rule: Host(`${SANDBOX_GITEA_HOST:-git.tools.localhost}`)
+      traefik.http.routers.gitea.entrypoints: websecure
+      traefik.http.services.gitea.loadbalancer.server.port: "3000"

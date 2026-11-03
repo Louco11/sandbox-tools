@@ -1,4 +1,4 @@
-.PHONY: setup stand demo-forge demo-on demo-off demo-status lan local demo-identity demo-groups demo-access demo-data-rights demo-notify demo-connector validate-connector up bundle backup backup-verify backup-schedule restore migrate down reset ps logs psql env demo-gateway ci-image check deploy tools extend revoke agents
+.PHONY: setup stand demo-forge tls-cert lan local demo-identity demo-groups demo-access demo-data-rights demo-notify demo-connector validate-connector up bundle backup backup-verify backup-schedule restore migrate down reset ps logs psql env demo-gateway ci-image check deploy tools extend revoke agents
 
 # Команды стенда — только на сервере. Рабочая копия из infra/remote.sh стенда не имеет и второй не поднимает.
 stand:
@@ -20,14 +20,8 @@ up: stand env ci-image ## Поднять стенд целиком
 bundle: ## Архив платформы для другого устройства: main без тулов, секретов и истории (infra/install.sh)
 	@./infra/install.sh bundle
 
-demo-on: stand ## Включить демо-слой: демо-источники, их данные и коннекторы
-	@./infra/demo-layer.sh on
-
-demo-off: stand ## Выключить демо-слой: в контуре остаются только источники стенда
-	@./infra/demo-layer.sh off
-
-demo-status: ## Включён ли демо-слой и что сейчас в контуре
-	@./infra/demo-layer.sh
+tls-cert: ## Самоподписанный сертификат для проверки TLS: make tls-cert [DOMAIN=…]
+	@./infra/tls.sh "$(DOMAIN)"
 
 public: ## Публичный экспорт в dist/public: платформа без тулов, секретов и личных данных (не пушит)
 	@./infra/publish.sh
@@ -35,6 +29,8 @@ public: ## Публичный экспорт в dist/public: платформа 
 
 migrate: stand env ## Досоздать новые источники и гранты на живом стенде без потери данных (идемпотентно)
 	docker compose up -d --wait postgres
+	docker compose exec -T postgres sh /docker-entrypoint-initdb.d/04-boards.sh
+	docker compose exec -T postgres sh /docker-entrypoint-initdb.d/05-pastry.sh
 	docker compose exec -T postgres sh /docker-entrypoint-initdb.d/06-gateway-grants.sh
 	docker compose exec -T postgres sh /docker-entrypoint-initdb.d/07-tool-history.sh
 	docker compose exec -T postgres sh /docker-entrypoint-initdb.d/08-identity.sh
@@ -42,6 +38,8 @@ migrate: stand env ## Досоздать новые источники и гра
 	docker compose exec -T postgres sh /docker-entrypoint-initdb.d/10-tool-access.sh
 	docker compose exec -T postgres sh /docker-entrypoint-initdb.d/11-access-requests.sh
 	docker compose exec -T postgres sh /docker-entrypoint-initdb.d/12-forge-tokens.sh
+	docker compose exec -T postgres sh /docker-entrypoint-initdb.d/13-keycloak.sh
+	docker compose exec -T postgres sh /docker-entrypoint-initdb.d/14-gitea.sh
 	docker compose up -d --build --wait gateway
 
 env:
@@ -99,8 +97,8 @@ check: ## Контракт допуска и типы — то же, что в C
 	node packages/manifest/src/cli.ts
 	npm run typecheck
 
-deploy: stand ## Выкатить тул вручную из рабочей копии (обычно это делает деплоер): make deploy TOOL=manager-board
-	node charts/tool-base/deploy.ts $(TOOL)
+deploy: stand ## Выкатить тул вручную из его репозитория (обычно это делает деплоер): make deploy TOOL=manager-board
+	cd tools/$(TOOL) && node ../../charts/tool-base/deploy.ts $(TOOL)
 
 tools: stand ## Тулы в контуре: срок жизни, предел автопродления, последний заход человека
 	@set -a; . ./.env; curl -s -H "Authorization: Bearer $$GATEWAY_ADMIN_TOKEN" localhost:18080/v1/admin/tools \

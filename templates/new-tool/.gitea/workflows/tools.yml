@@ -1,0 +1,41 @@
+# Проверка ветки тула: контракт допуска → типы. Больше ничего.
+# Workflow берётся из самой ветки, поэтому у джобы нет ни секретов, ни Docker, ни доступа к гейтвею:
+# переписав этот файл в ветке, получить можно только то, что и так есть в ветке.
+# Выкатывает деплоер платформы после зелёного прогона: main → прод, preview/<тул> → превью.
+# Реестр источников — из пакета @sandbox/registry (снимок main платформы); окончательный допуск — гейтвей.
+name: tools
+
+on:
+  push:
+    branches: ['**']
+
+jobs:
+  pipeline:
+    runs-on: ubuntu-latest
+    steps:
+      # Без actions/checkout: CI не зависит от github.com, всё берётся из самой Gitea.
+      - name: Checkout
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          AUTH="Authorization: Basic $(printf 'ci:%s' "$TOKEN" | base64 -w0)"
+          git -c http.extraHeader="$AUTH" fetch -q origin \
+            "+refs/heads/main:refs/remotes/origin/main" "+$GITHUB_REF:refs/remotes/origin/current"
+          git checkout -q "$GITHUB_SHA"
+
+      # Реестр npm-пакетов каркаса — Gitea стенда; чтение публичное, секретов не нужно.
+      # package-lock не коммитим: URL тарболов в нём зависят от хоста автора (localhost), а Gitea отдаёт
+      # tarball-URL из ROOT_URL — с чужим локом npm ci падает. Установка — npm install по package.json.
+      - name: npm-registry каркаса
+        run: echo "@sandbox:registry=http://gitea:3000/api/packages/platform/npm" > .npmrc
+
+      - name: Зависимости
+        run: npm install --no-audit --no-fund
+
+      - name: Контракт допуска (tool.yaml против реестра)
+        run: node node_modules/@sandbox/manifest/dist/cli.js
+
+      - name: Типы
+        run: npx tsc -p tsconfig.json

@@ -4,7 +4,7 @@
  * git рабочей копии — смонтирована read-only. Прав на данные источников у главной нет.
  */
 import { spawnSync } from 'node:child_process';
-import { DOMAIN, GATEWAY_URL, GITEA_AUTH, IDENTITY_TOKEN, GITEA_URL, IDENTITY_URL, NOTIFIER_URL, NOTIFY_TOKEN, PORTAL_TOKEN, PUBLIC_PORT, REPO, WORKTREE } from './config.ts';
+import { DOMAIN, GATEWAY_URL, GITEA_AUTH, GITEA_URL, IDENTITY_URL, NOTIFIER_URL, NOTIFY_TOKEN, PORTAL_TOKEN, PUBLIC_PORT, REPO, WORKTREE } from './config.ts';
 
 
 export interface GatewayTool {
@@ -30,29 +30,22 @@ export interface Pull {
 export interface Review { user: { login: string }; state: string; stale?: boolean; dismissed?: boolean }
 export interface Manifest { owner: string; ttl_days: number; sources: string[]; writes: string[]; started_at: string | null }
 
-/**
- * Доступ к репозиторию от имени человека (шаг Б6, починка Ч5): сервис личности выдаёт токен его бота
- * `<логин>-agent`. Раньше портал писал общей учётной записью, пароль которой лежит в `.env` стенда, —
- * и в истории репозитория было не разобрать, кто на самом деле нажал кнопку.
- */
-export async function forgeAs(identity: string): Promise<string> {
-  const res = await fetch(`${IDENTITY_URL}/forge/token`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${IDENTITY_TOKEN}`, 'X-Sandbox-Identity': identity },
-    signal: AbortSignal.timeout(15_000),
-  });
-  const body = (await res.json().catch(() => ({}))) as { error?: string; user?: string; token?: string };
-  if (!res.ok || !body.user || !body.token) throw new Error(body.error ?? `сервис личности: ${res.status}`);
-  return Buffer.from(`${body.user}:${body.token}`).toString('base64');
-}
-
-export async function gitea<T>(path: string, init?: { method: string; body: unknown; auth?: string }): Promise<T> {
-  const res = await fetch(`${GITEA_URL}/api/v1/repos/${REPO}${path}`, {
+export async function gitea<T>(path: string, init?: { method: string; body: unknown }, repo = REPO): Promise<T> {
+  const res = await fetch(`${GITEA_URL}/api/v1/repos/${repo}${path}`, {
     method: init?.method ?? 'GET',
-    headers: { Authorization: `Basic ${init?.auth ?? GITEA_AUTH}`, 'Content-Type': 'application/json' },
+    headers: { Authorization: `Basic ${GITEA_AUTH}`, 'Content-Type': 'application/json' },
     body: init ? JSON.stringify(init.body) : undefined,
   });
-  if (!res.ok) throw new Error(`Gitea ${path}: ${res.status} ${init ? await res.text().catch(() => '') : ''}`.trim());
+  if (!res.ok) throw new Error(`Gitea ${repo}${path}: ${res.status} ${init ? await res.text().catch(() => '') : ''}`.trim());
+  return (await res.json()) as T;
+}
+
+/** Глобальные вызовы Gitea вне конкретного репозитория (поиск по topic). */
+async function giteaGlobal<T>(path: string): Promise<T> {
+  const res = await fetch(`${GITEA_URL}/api/v1${path}`, {
+    headers: { Authorization: `Basic ${GITEA_AUTH}`, 'Content-Type': 'application/json' },
+  });
+  if (!res.ok) throw new Error(`Gitea ${path}: ${res.status}`);
   return (await res.json()) as T;
 }
 
@@ -62,14 +55,15 @@ export async function gatewayTools(): Promise<GatewayTool[]> {
   return ((await res.json()) as { tools: GatewayTool[] }).tools;
 }
 
-/** Тулы в main: папки tools/<имя> с tool.yaml. Разбор YAML минимальный — манифест плоский. */
+/** Тулы — репозитории `platform/<slug>` с topic `sandbox-tool`, манифест в корне. Разбор YAML минимальный. */
 export async function mainTools(): Promise<Map<string, Manifest>> {
-  const dirs = await gitea<{ name: string; type: string }[]>('/contents/tools?ref=main');
+  const found = await giteaGlobal<{ data: { full_name: string }[] }>('/repos/search?topic=sandbox-tool&limit=100');
   const out = new Map<string, Manifest>();
   await Promise.all(
-    dirs.filter((d) => d.type === 'dir').map(async (d) => {
-      const f = await gitea<{ content: string }>(`/contents/tools/${d.name}/tool.yaml?ref=main`).catch(() => null);
-      if (f) out.set(d.name, parseManifest(Buffer.from(f.content, 'base64').toString('utf8')));
+    found.data.map(async (r) => {
+      const name = r.full_name.split('/')[1]!;
+      const f = await gitea<{ content: string }>('/contents/tool.yaml?ref=main', undefined, r.full_name).catch(() => null);
+      if (f) out.set(name, parseManifest(Buffer.from(f.content, 'base64').toString('utf8')));
     }),
   );
   return out;
@@ -125,20 +119,23 @@ export interface PullInfo {
   approvedBy: string[]; changesRequested: string[];
 }
 
-export async function ciState(sha: string): Promise<string> {
-  const s = await gitea<{ state: string; total_count: number }>(`/commits/${sha}/status`).catch(() => null);
+export async function ciState(sha: string, repo = REPO): Promise<string> {
+  const s = await gitea<{ state: string; total_count: number }>(`/commits/${sha}/status`, undefined, repo).catch(() => null);
   return !s || s.total_count === 0 ? 'нет' : s.state;
 }
 
-export async function repoState(): Promise<{ branches: BranchInfo[]; merged: string[]; pulls: PullInfo[] }> {
+export async function repoState(repo = REPO): Promise<{ branches: BranchInfo[]; merged: string[]; pulls: PullInfo[] }> {
   const [branches, pulls] = await Promise.all([
-    gitea<Branch[]>('/branches?limit=100'),
-    gitea<Pull[]>('/pulls?state=open&limit=50'),
+    gitea<Branch[]>('/branches?limit=100', undefined, repo),
+    gitea<Pull[]>('/pulls?state=open&limit=50', undefined, repo),
   ]);
 
   const pullInfo = new Map<string, PullInfo>();
   await Promise.all(pulls.map(async (p) => {
-    const [reviews, ci] = await Promise.all([gitea<Review[]>(`/pulls/${p.number}/reviews`).catch(() => []), ciState(p.head.sha)]);
+    const [reviews, ci] = await Promise.all([
+      gitea<Review[]>(`/pulls/${p.number}/reviews`, undefined, repo).catch(() => []),
+      ciState(p.head.sha, repo),
+    ]);
     const current = reviews.filter((r) => !r.stale && !r.dismissed);
     pullInfo.set(p.head.ref, {
       number: p.number, title: p.title, url: p.html_url, author: p.user.login, mergeable: p.mergeable, ci, head: p.head.ref,
@@ -149,7 +146,7 @@ export async function repoState(): Promise<{ branches: BranchInfo[]; merged: str
 
   const merged: string[] = [];
   const infos = (await Promise.all(branches.filter((b) => b.name !== 'main').map(async (b): Promise<BranchInfo | null> => {
-    const cmp = await gitea<Compare>(`/compare/main...${encodeURIComponent(b.name)}`).catch(() => null);
+    const cmp = await gitea<Compare>(`/compare/main...${encodeURIComponent(b.name)}`, undefined, repo).catch(() => null);
     if (!cmp || cmp.total_commits === 0) {
       merged.push(b.name);
       return null;
@@ -157,7 +154,7 @@ export async function repoState(): Promise<{ branches: BranchInfo[]; merged: str
     const files = cmp.commits.flatMap((c) => (c.files ?? []).map((f) => f.filename));
     return {
       name: b.name, ahead: cmp.total_commits, sha: b.commit.id, updated: b.commit.timestamp, author: b.commit.author.name,
-      message: b.commit.message.split('\n')[0]!, ci: await ciState(b.commit.id), ...classify(files),
+      message: b.commit.message.split('\n')[0]!, ci: await ciState(b.commit.id, repo), ...classify(files),
       pr: pullInfo.get(b.name) ?? null,
     };
   }))).filter((b): b is BranchInfo => b !== null);
@@ -258,7 +255,7 @@ export interface Platform {
 }
 export const platform = () => gatewayGet<Platform>('/v1/admin/platform');
 
-export interface Deploy { sha: string; branch: string; state: string; started_at?: string; finished_at?: string; log?: string }
+export interface Deploy { sha: string; repo?: string; branch: string; state: string; started_at?: string; finished_at?: string; log?: string }
 export async function deployerHealth(): Promise<boolean> {
   return fetch(`${DEPLOYER_URL}/healthz`, { signal: AbortSignal.timeout(2000) }).then((r) => r.ok, () => false);
 }
@@ -270,13 +267,13 @@ export async function recentDeploys(): Promise<Deploy[]> {
 export async function deployOf(sha: string): Promise<Deploy | null> {
   return fetch(`${DEPLOYER_URL}/deploys/${sha}`, { signal: AbortSignal.timeout(3000) }).then((r) => (r.ok ? (r.json() as Promise<Deploy>) : null), () => null);
 }
-export async function mainHead(): Promise<string> {
-  return (await gitea<{ commit: { id: string } }>('/branches/main')).commit.id;
+export async function mainHead(repo = REPO): Promise<string> {
+  return (await gitea<{ commit: { id: string } }>('/branches/main', undefined, repo)).commit.id;
 }
 
 export interface CiRun { run_number: number; status: string; head_branch: string; head_sha: string; display_title: string; updated_at?: string }
-export async function recentRuns(): Promise<CiRun[]> {
-  return (await gitea<{ workflow_runs: CiRun[] }>('/actions/tasks?limit=8')).workflow_runs.slice(0, 8);
+export async function recentRuns(repo = REPO): Promise<CiRun[]> {
+  return (await gitea<{ workflow_runs: CiRun[] }>('/actions/tasks?limit=8', undefined, repo)).workflow_runs.slice(0, 8);
 }
 
 // ---------- входящие человека (сервис уведомлений) --------------------------------------------
@@ -323,8 +320,10 @@ export async function startsOf(tools: string[], main: Map<string, Manifest>): Pr
   await Promise.all(tools.map(async (t) => {
     const stamp = main.get(t)?.started_at;
     if (stamp && !Number.isNaN(Date.parse(stamp))) return void out.set(t, { at: stamp, exact: true });
+    const repo = `platform/${t}`;
     const commits = await gitea<{ commit: { author: { date: string } } }[]>(
-      `/commits?sha=main&path=${encodeURIComponent(`tools/${t}/tool.yaml`)}&limit=50&stat=false&files=false&verification=false`,
+      `/commits?sha=main&path=${encodeURIComponent('tool.yaml')}&limit=50&stat=false&files=false&verification=false`,
+      undefined, repo,
     ).catch(() => []);
     const first = commits.at(-1)?.commit.author.date;
     if (first) out.set(t, { at: new Date(first).toISOString(), exact: false });

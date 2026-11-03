@@ -1,8 +1,7 @@
 /** /dev — разработчику: тулы с превью и ветками, PR, изменения каркаса, рабочая копия стенда. */
 import { DOMAIN, GITEA_PUBLIC, REPO, TOOL_URL } from '../config.ts';
 import { branchSlug, NEUTRAL, type GatewayTool, type Local, type Manifest, type repoState } from '../data.ts';
-import { removalBranch } from '../actions.ts';
-import { ago, badge, branchLine, days, deleteButton, esc, layout, lifetime, prLine } from '../html.ts';
+import { ago, badge, branchLine, days, deleteButton, esc, layout, lifetime } from '../html.ts';
 
 export function render(data: {
   gw: GatewayTool[] | Error; main: Map<string, Manifest> | Error;
@@ -33,7 +32,6 @@ export function render(data: {
     ['ждут одобрения', repo.pulls.filter((p) => !p.approvedBy.length).length],
   ];
 
-  const removalPr = (tool: string) => repo.pulls.find((p) => p.head === removalBranch(tool)) ?? null;
   const branchOfPreview = (instance: string) => {
     const slug = instance.slice(instance.indexOf('--') + 2);
     const tool = instance.slice(0, instance.indexOf('--'));
@@ -47,19 +45,15 @@ export function render(data: {
 
   const prodBlock = (name: string, m: Manifest | undefined, t: GatewayTool | undefined, owner: string) => {
     const alive = t && !t.revoked_at && days(t.expires_at) > 0;
-    const pr = removalPr(name);
     const head = `<div class="pt-inst-head">${badge('ok', 'ПРОД')} ${alive ? `<a href="${TOOL_URL(name)}">${esc(name)}.${DOMAIN}</a>` : `<span class="sx-muted">${esc(name)}</span>`}
       ${alive ? deleteButton('/revoke', 'instance', name, 'Удалить', `Удалить прод-инстанс ${name}? Контейнер удалится в течение минуты, данные в источниках останутся.`, owner, data.actor, t?.owners) : ''}</div>`;
     let body: string;
     if (!t) body = `<div class="sx-muted">${m ? 'ещё не выкачен — CI выкатит при следующем прогоне main' : 'появится после мержа PR с тулом'}</div>`;
     else body = lifetime(t);
-    let removal = '';
-    if (m && t && (t.revoked_at || days(t.expires_at) <= 0)) {
-      removal = pr
-        ? `<div class="pt-sec">Удаление кода: ${prLine(pr)}</div>`
-        : `<div class="pt-sec pt-row"><span class="sx-muted">Инстанс удалён, код ещё в main.</span>
-            ${deleteButton('/remove-code', 'tool', name, 'Убрать код из main → PR', `Открыть PR, удаляющий tools/${name} из main? Мержить будете вы.`, owner, data.actor, t?.owners)}</div>`;
-    } else if (m && pr) removal = `<div class="pt-sec">Удаление кода: ${prLine(pr)}</div>`;
+    const removal = m && t && (t.revoked_at || days(t.expires_at) <= 0)
+      ? `<div class="pt-sec pt-row"><span class="sx-muted">Инстанс удалён, код ещё в репозитории.</span>
+          ${deleteButton('/remove-code', 'tool', name, 'Удалить репозиторий', `Удалить репозиторий platform/${name}? Это действие нельзя отменить: вернуть тул сможет только новый scaffold.`, owner, data.actor, t?.owners)}</div>`
+      : '';
     return `<div class="pt-inst pt-prod">${head}${body}${removal}</div>`;
   };
 

@@ -136,6 +136,91 @@ export async function dropForgeTokens(owner: string, reason: string): Promise<nu
   return dropTokens(owner, botOf(owner), reason);
 }
 
+// ---------- репозиторий на тул -----------------------------------------------------------
+
+export interface ToolRepoFile {
+  /** Относительный путь в репозитории (tool.yaml, src/server.ts, …). */
+  path: string;
+  /** Содержимое в base64 — так ждёт Gitea contents API. */
+  content: string;
+}
+
+export interface ToolRepo {
+  repo: string;
+  html_url: string;
+  clone_url: string;
+}
+
+/**
+ * Репозиторий нового тула `platform/<slug>`: шаблон первым коммитом, topic `sandbox-tool`
+ * (по нему деплоер и главная находят тулы), защита main как у монорепо платформы.
+ * Создаётся только сервисом личности: админская учётка Gitea остаётся на сервере,
+ * агент получает готовый репозиторий и пишет туда ветки своим ботом.
+ */
+export async function createToolRepo(owner: string, input: { name: string; title: string; description: string; files: ToolRepoFile[] }): Promise<ToolRepo> {
+  const bot = await ensureBot(owner);
+  const repo = `platform/${input.name}`;
+  if (await gitea(`/repos/${repo}`)) throw new Error(`репозиторий ${repo} уже существует`);
+
+  await gitea('/orgs/platform/repos', {
+    method: 'POST',
+    body: { name: input.name, description: input.title, private: true, default_branch: 'main' },
+  });
+  try {
+    await gitea(`/repos/${repo}/contents`, {
+      method: 'POST',
+      body: {
+        files: input.files.map((f) => ({ path: f.path, content: f.content, operation: 'create' })),
+        message: `${input.name}: тул из шаблона\n\n${input.description}`,
+        branch: 'main',
+      },
+    });
+    await gitea(`/repos/${repo}/topics`, { method: 'PUT', body: { topics: ['sandbox-tool'] } });
+    // Та же защита, что у монорепо (infra/bootstrap.sh): пуш в main запрещён всем, мерж — после
+    // одобрения человеком и зелёного CI, новые коммиты сбрасывают одобрение.
+    await gitea(`/repos/${repo}/branch_protections`, {
+      method: 'POST',
+      body: {
+        rule_name: 'main',
+        enable_push: false,
+        enable_merge_whitelist: true,
+        merge_whitelist_usernames: [process.env.SANDBOX_HUMAN ?? ''],
+        merge_whitelist_teams: ['approvers'],
+        required_approvals: 1,
+        enable_approvals_whitelist: true,
+        approvals_whitelist_username: [process.env.SANDBOX_HUMAN ?? ''],
+        approvals_whitelist_teams: ['approvers'],
+        enable_status_check: true,
+        status_check_contexts: ['tools / pipeline (push)'],
+        block_on_rejected_reviews: true,
+        block_on_outdated_branch: false,
+        dismiss_stale_approvals: true,
+        block_admin_merge_override: true,
+      },
+    });
+    // Бот человека пишет ветки; деплоеру — статусы коммитов и выкатка, главной — чтение.
+    await gitea(`/repos/${repo}/collaborators/${encodeURIComponent(bot)}`, { method: 'PUT', body: { permission: 'write' } });
+    for (const [user, permission] of [
+      [process.env.GITEA_DEPLOYER_USER ?? 'sandbox-deployer', 'write'],
+      [process.env.GITEA_AGENT_USER ?? 'sandbox-agent', 'read'],
+    ] as const) {
+      await gitea(`/repos/${repo}/collaborators/${encodeURIComponent(user)}`, { method: 'PUT', body: { permission } });
+    }
+  } catch (e) {
+    // Недособранный репозиторий не оставляем: следующая попытка начнёт с чистого листа.
+    await gitea(`/repos/${repo}`, { method: 'DELETE' }).catch(() => null);
+    throw e;
+  }
+  log({ type: 'forge_repo_created', owner, repo, bot });
+  return { repo, html_url: `${GITEA_PUBLIC}/${repo}`, clone_url: `${GITEA_PUBLIC}/${repo}.git` };
+}
+
+/** Удаление репозитория тула — по решению его владельца (проверяет вызывающий в main.ts). */
+export async function deleteToolRepo(name: string): Promise<void> {
+  await gitea(`/repos/platform/${name}`, { method: 'DELETE' });
+  log({ type: 'forge_repo_deleted', repo: `platform/${name}` });
+}
+
 /** Просроченные токены удаляются сами: срок должен что-то значить, а не украшать ответ. */
 export async function sweepForgeTokens(): Promise<number> {
   const { rows } = await service.query<{ owner: string }>(
