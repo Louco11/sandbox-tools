@@ -30,7 +30,17 @@ ok()  { printf '  \033[32m✓\033[0m %s\n' "$*"; }
 
 command -v git >/dev/null || die "нужен git"
 command -v node >/dev/null || die "нужен node ≥ 22.18"
-[ -f publish/LICENSE ] || die "нет publish/LICENSE — публичные файлы лежат в publish/"
+# Эти файлы можно переносить в публичный репозиторий. Остальное содержимое publish/ не копируется.
+PUBLIC_ASSETS='LICENSE NOTICE README.md README.ru.head.md SECURITY.md tools/.gitignore tools/README.md .github/workflows/check.yml registry/sources.yaml registry/directory.yaml'
+for f in $PUBLIC_ASSETS; do
+  [ -f "publish/$f" ] && [ ! -L "publish/$f" ] || die "нет обычного файла publish/$f"
+done
+
+# Новые подключения требуют публичной демоверсии или отдельного решения об экспорте.
+# Не пропускаем неизвестный коннектор: его код может содержать адреса, а compose — ссылки на него.
+if git ls-files 'connectors/*' | cut -d/ -f2 | sort -u | grep -qvE '^(crm-demo|postgres|suppliers)$'; then
+  die "в рабочем дереве есть коннектор вне списка публичных демо"
+fi
 
 # История публичного репозитория не переписывается: если она уже есть, обновление — обычный коммит.
 say "каталог $OUT"
@@ -49,6 +59,7 @@ say "копирую платформу"
 FILES=$(git ls-files \
   | grep -v '^tools/' \
   | grep -v '^publish/' \
+  | grep -v '^registry/' \
   | grep -v '^\.mcp\.json$' \
   | grep -v '^\.cursor/' \
   | grep -v '^opencode\.json$')
@@ -60,9 +71,21 @@ for f in $FILES; do
 done
 ok "$COUNT файлов"
 
+# Реестр и справочник конкретного стенда могут содержать внутренние схемы, группы, логины и адреса.
+# Публичный стенд получает только подготовленные демонстрационные файлы.
+say "демонстрационные источники и справочник"
+mkdir -p "$OUT/registry"
+for f in $PUBLIC_ASSETS; do
+  mkdir -p "$OUT/publish/$(dirname "$f")"
+  cp "publish/$f" "$OUT/publish/$f"
+done
+cp publish/registry/sources.yaml publish/registry/directory.yaml "$OUT/registry/"
+ok "реестр и справочник собраны из публичных демофайлов"
+
 # 2. Описания: английский README впереди, русский рядом.
 say "описания"
 # Русский README уезжает как есть, но с врезкой: в публичном репозитории тулов нет, и сценарии это учитывают.
+if [ ! -f "$OUT/README.ru.md" ]; then
 node --disable-warning=ExperimentalWarning -e '
 const { readFileSync, writeFileSync } = require("node:fs");
 const body = readFileSync(process.argv[1], "utf8").split("\n");
@@ -70,6 +93,7 @@ const head = readFileSync(process.argv[2], "utf8").trim();
 const at = body.findIndex((l) => l.startsWith("# ")) + 1;
 writeFileSync(process.argv[3], [...body.slice(0, at), "", head, ...body.slice(at)].join("\n"));
 ' "$OUT/README.md" publish/README.ru.head.md "$OUT/README.ru.md"
+fi
 rm "$OUT/README.md"
 cp publish/README.md "$OUT/README.md"
 cp publish/SECURITY.md publish/LICENSE "$OUT/"
@@ -168,7 +192,8 @@ fi
 
 # 6. Проверки самой платформы на чистом дереве: контракт допуска должен проходить и без тулов.
 say "контракт допуска на чистом дереве"
-(cd "$OUT" && node packages/manifest/src/cli.ts) | tail -1
+validation=$(cd "$OUT" && node packages/manifest/src/cli.ts)
+printf '%s\n' "$validation" | tail -1
 
 # 7. Репозиторий под пуш: история одна, чужой e-mail в неё не попадает.
 say "git"
