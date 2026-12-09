@@ -157,7 +157,7 @@ export interface ToolRepo {
  * Создаётся только сервисом личности: админская учётка Gitea остаётся на сервере,
  * агент получает готовый репозиторий и пишет туда ветки своим ботом.
  */
-export async function createToolRepo(owner: string, input: { name: string; title: string; description: string; files: ToolRepoFile[] }): Promise<ToolRepo> {
+export async function createToolRepo(owner: string, input: { name: string; title: string; description: string; files: ToolRepoFile[]; previewFirst?: boolean }): Promise<ToolRepo> {
   const bot = await ensureBot(owner);
   const repo = `platform/${input.name}`;
   if (await gitea(`/repos/${repo}`)) throw new Error(`репозиторий ${repo} уже существует`);
@@ -170,8 +170,8 @@ export async function createToolRepo(owner: string, input: { name: string; title
     await gitea(`/repos/${repo}/contents`, {
       method: 'POST',
       body: {
-        files: input.files.map((f) => ({ path: f.path, content: f.content, operation: 'create' })),
-        message: `${input.name}: тул из шаблона\n\n${input.description}`,
+        files: input.files.map((f) => ({ path: input.previewFirst && f.path === 'tool.yaml' ? 'tool.yaml.example' : f.path, content: f.content, operation: 'create' })),
+        message: `${input.name}: тул из шаблона${input.previewFirst ? ' [skip ci]' : ''}\n\n${input.description}`,
         branch: 'main',
       },
     });

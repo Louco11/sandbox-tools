@@ -393,7 +393,7 @@ async function forgeRepoApi(req: http.IncomingMessage, res: http.ServerResponse)
   }
   try {
     const body = await readJson(req, 2_000_000);
-    const { name, title, description, files } = body as { name?: string; title?: string; description?: string; files?: ToolRepoFile[] };
+    const { name, title, description, files, preview_first } = body as { name?: string; title?: string; description?: string; files?: ToolRepoFile[]; preview_first?: boolean };
     if (!name || !/^[a-z][a-z0-9]*(-[a-z0-9]+)*$/.test(name) || name.length < 3 || name.length > 40) {
       return json(res, 400, { error: 'name: slug 3–40 символов, строчные буквы, цифры и дефисы' });
     }
@@ -412,7 +412,7 @@ async function forgeRepoApi(req: http.IncomingMessage, res: http.ServerResponse)
     }
     if (!files.some((f) => f.path === 'tool.yaml')) return json(res, 400, { error: 'в файлах нет tool.yaml' });
 
-    const repo = await createToolRepo(key.owner, { name, title, description, files });
+    const repo = await createToolRepo(key.owner, { name, title, description, files, previewFirst: preview_first === true });
     await auditKey({ actor: key.owner, operation: 'forge.repo', allowed: true, reason: `создан ${repo.repo}, ключ ${key.prefix}` });
     return json(res, 201, { ...repo, owner: key.owner });
   } catch (e) {
