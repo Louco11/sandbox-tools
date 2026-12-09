@@ -178,14 +178,19 @@ check "личная почта" "[A-Za-z0-9._%+-]+@(gmail|yandex|mail|outlook|ic
 check "приватные ключи" "BEGIN [A-Z ]*PRIVATE KEY"
 check "присвоенные секреты" "^[A-Z_]{4,}=[A-Za-z0-9+/]{20,}$"
 check "пароли и токены значением" "(password|secret|token|api_key)[\"']?[[:space:]]*[:=][[:space:]]*[\"'][A-Za-z0-9+/_-]{12,}[\"']"
-# Кто подписан под уже опубликованными коммитами: это уезжает в GitHub и видно всем.
+# Подписи новых коммитов уезжают в GitHub и видны всем. Уже опубликованную историю origin/main
+# повторно не проверяем: она не уезжает заново, а переписывать её ради смены почты нельзя.
 if [ -d "$OUT/.git" ] && (cd "$OUT" && git rev-parse -q --verify HEAD >/dev/null 2>&1); then
-  WHO=$(cd "$OUT" && git log --format='%an <%ae>%n%cn <%ce>' | sort -u)
+  RANGE=
+  if (cd "$OUT" && git rev-parse -q --verify origin/main >/dev/null 2>&1); then
+    RANGE=origin/main..HEAD
+  fi
+  WHO=$(cd "$OUT" && git log --format='%an <%ae>%n%cn <%ce>' $RANGE | sort -u)
   if printf '%s' "$WHO" | grep -qE "@(gmail|yandex|mail|outlook|icloud)\."; then
-    printf '  \033[31m✗\033[0m подпись коммитов: %s\n' "$(printf '%s' "$WHO" | tr '\n' ' ')" >&2
+    printf '  \033[31m✗\033[0m подпись новых коммитов: %s\n' "$(printf '%s' "$WHO" | tr '\n' ' ')" >&2
     fail=1
   else
-    ok "подпись коммитов: $(printf '%s' "$WHO" | tr '\n' ' ')"
+    ok "подпись новых коммитов: $(printf '%s' "${WHO:-новых коммитов нет}" | tr '\n' ' ')"
   fi
 fi
 [ "$fail" = 0 ] || die "экспорт остановлен: сначала уберите найденное"

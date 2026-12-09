@@ -41,11 +41,21 @@ export interface IssuePull {
   body: string;
   merged: boolean;
   base: { ref: string; repo?: { full_name: string } };
+  head?: { ref: string; sha?: string; repo?: { full_name: string } };
 }
 
 export function mergedFirstIssuePull(pull: IssuePull, repo: string, issue: number): boolean {
   return pull.merged === true && pull.base.ref === 'main' && pull.base.repo?.full_name === repo
     && !!pull.body?.includes(pullMarker(issue));
+}
+
+/** После мержа в main удаляем только исходную ветку того же репозитория, никогда main или ветку fork. */
+export function mergedPullBranch(pull: IssuePull, repo: string, currentSha?: string): string | null {
+  if (pull.merged !== true || pull.base.ref !== 'main' || pull.base.repo?.full_name !== repo) return null;
+  const branch = pull.head?.ref;
+  if (!branch || branch === 'main' || pull.head?.repo?.full_name !== repo) return null;
+  if (currentSha !== undefined && pull.head?.sha !== currentSha) return null;
+  return branch;
 }
 
 const START = '<!-- sandbox:revision-status:start -->';

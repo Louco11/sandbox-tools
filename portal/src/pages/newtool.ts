@@ -77,7 +77,7 @@ export function renderNewTool(p: { actor: string | null; tools: number }): strin
   const ready = `<div class="sx-card pt-tool"><div class="pt-head"><h2>А готовый тул — в свой чат</h2></div>
     <div>Это другая связка: тул подключается к агенту как набор действий над данными
       (<code>sandbox-&lt;тул&gt;</code>). Команда и конфиги — на странице самого тула, в разделе «Подключить
-      к агенту»; сначала один раз <code>bin/sandbox-mcp login</code>, чтобы агент ходил от вашего имени.</div>
+      к агенту»; используйте личный ключ из кабинета и заголовок <code>Authorization: Bearer &lt;ключ&gt;</code>.</div>
     <div class="pt-actions"><a class="sx-btn" href="/">Каталог тулов</a><a class="sx-btn" href="/sources">Какие есть данные</a></div></div>`;
 
   return layout({

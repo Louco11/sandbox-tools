@@ -21,7 +21,7 @@ import http from 'node:http';
 import { DOMAIN, IDENTITY_HEADER, PORT, PUBLIC_ORIGIN } from './config.ts';
 import {
   activity, deployerHealth, events, deployOf, gatewayTools, inbox, metrics, notifierHealth, startsOf, localState, mainHead, mainTools, repositoryManifest, markRead, platform, recentDeploys, recentRuns,
-  addMember, allowedTools, createGroup, deleteGroup, groups, groupsOf, issueMcpKey, journal, keysOf, myKeys, registry,
+  addMember, allowedTools, availableGroups, createGroup, deleteGroup, groups, groupsOf, issueMcpKey, journal, keysOf, myKeys, registry,
   decideAccessRequest, myAccessRequests, removeMember, repoState, requestAccess, revokeAllKeys, revokeMcpKey,
   setToolAccess, toolAccess, toolMeta, toolRequests, authorizeSourceAction, auditSourceAction,
   type AccessRequest, type Local, type SourceOperation, type ToolAccess, type ToolMeta,
@@ -207,9 +207,9 @@ async function page(url: URL, actor: string | null, me?: { actor: string; groups
   if (tool) {
     if (!TOOL.test(tool)) return null;
     const repo = `platform/${tool}`;
-    const [gw, main, reg, repoStateOfTool, act, meta, head] = await Promise.all([
+    const [gw, main, reg, repoStateOfTool, act, meta, head, accessGroups] = await Promise.all([
       settle(gatewayTools()), settle(repositoryManifest(repo, true)), settle(registry()), settle(repoState(repo)), settle(activity(tool)),
-      toolMeta(tool), settle(mainHead(repo)),
+      toolMeta(tool), settle(mainHead(repo)), settle(availableGroups()),
     ]);
     // Последние события — тем же запросом, что и страница активности: на карточке их пять (П4).
     const last = await settle(events(identity, new URLSearchParams({ tool, days: '30', limit: '5', people: '1' })));
@@ -227,11 +227,11 @@ async function page(url: URL, actor: string | null, me?: { actor: string; groups
     const mine = me && !allowed ? await myAccessRequests(me.actor).catch(() => []) : [];
     const myRequest = mine.find((r) => r.tool === tool) ?? null;
     return renderTool({
-      access, mayManage, allowed, requests, myRequest,
+      access, accessGroups: ok(accessGroups, []), mayManage, allowed, requests, myRequest,
       name: tool, t: row, m: ok(main, undefined), meta, registry: ok(reg, null),
       previews: previews.filter(t => previewAccess[t.name] === true),
       branches: ok(repoStateOfTool, { branches: [], merged: [], pulls: [] }).branches,
-      activity: act, last, deploy, actor, notice, problem, errors: errs(gw, main, reg, repoStateOfTool),
+      activity: act, last, deploy, actor, notice, problem, errors: errs(gw, main, reg, repoStateOfTool, accessGroups),
     });
   }
 
