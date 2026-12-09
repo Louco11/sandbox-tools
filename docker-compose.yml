@@ -207,6 +207,7 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - deployer-state:/state
+      - framework-packages:/framework-packages
     ports:
       - "${SANDBOX_BIND:-127.0.0.1}:18090:8080"
     networks: [ci, control, tools]
@@ -377,9 +378,11 @@ services:
     environment:
       GATEWAY_URL: http://gateway:8080
       GATEWAY_PORTAL_TOKEN: ${GATEWAY_PORTAL_TOKEN:?run make env}
-      SANDBOX_SCHEME: ${SANDBOX_SCHEME:-http}
       SANDBOX_PORT_SUFFIX: "${SANDBOX_PORT_SUFFIX-:18000}"
       SANDBOX_DOMAIN: ${SANDBOX_DOMAIN:-tools.localhost}
+      SANDBOX_SCHEME: ${SANDBOX_SCHEME:-http}
+      # Пустой = без порта в публичных URL (за TLS-прокси); локально не задан → 18000
+      SANDBOX_PUBLIC_PORT: ${SANDBOX_PUBLIC_PORT-18000}
       GITEA_PUBLIC_URL: ${SANDBOX_GITEA_SCHEME:-http}://${SANDBOX_GITEA_HOST:-${SANDBOX_HOST:-localhost}}${SANDBOX_GITEA_SUFFIX-:13000}
       GITEA_URL: http://gitea:3000
       GITEA_AGENT_USER: ${GITEA_AGENT_USER:?run make env}
@@ -412,6 +415,7 @@ services:
       KC_BOOTSTRAP_ADMIN_USERNAME: ${KEYCLOAK_ADMIN_USER:-admin}
       KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?run make env}
       KC_HOSTNAME: ${SANDBOX_SCHEME:-http}://auth.${SANDBOX_DOMAIN:-tools.localhost}${SANDBOX_PORT_SUFFIX-:18000}
+      KC_HOSTNAME_ADMIN: http://localhost:18081
       KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
       KC_HTTP_ENABLED: "true"
       KC_PROXY_HEADERS: xforwarded
@@ -425,9 +429,11 @@ services:
   keycloak-proxy:
     image: nginx:1.27-alpine
     depends_on: [keycloak]
+    ports:
+      - "127.0.0.1:18081:8081"
     volumes:
       - ./infra/keycloak-proxy.conf:/etc/nginx/conf.d/default.conf:ro
-    networks: [tools]
+    networks: [tools, edge]
     labels:
       traefik.enable: "true"
       traefik.docker.network: sandbox_tools
@@ -523,12 +529,17 @@ services:
     restart: unless-stopped
 
   traefik:
-    image: traefik:v3.5
+    # v3.7: в v3.5 встроен старый docker-клиент (API 1.24), отвергаемый современными демонами (минимум 1.40)
+    image: traefik:v3.7
     command:
       - --providers.docker=true
       - --providers.docker.exposedbydefault=false
       - --providers.docker.network=sandbox_tools
       - --entrypoints.web.address=:80
+      # За фронтом (nginx на VPS, cloudflared) TLS терминируется снаружи, сюда http.
+      # Без этого traefik перезаписывает X-Forwarded-Proto на http и Keycloak строит
+      # публичные URL (token_endpoint и т.д.) по http. Фронты свои — доверяем.
+      - --entrypoints.web.forwardedHeaders.insecure=true
       - --api.dashboard=true
     ports:
       - "${SANDBOX_BIND:-127.0.0.1}:18000:80"
@@ -557,6 +568,8 @@ volumes:
   pgdata: {}
   gitea-data: {}
   runner-data: {}
+  framework-packages:
+    name: sandbox-framework-packages
   deployer-state: {}
   notifier-state: {}
   identity-state: {}

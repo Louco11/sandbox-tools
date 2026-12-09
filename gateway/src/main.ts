@@ -402,17 +402,50 @@ app.post('/v1/admin/tools/:name/access-requests/:id', route(async (req, res) => 
 // ---------- группы песочницы (шаг Б3): состав задаёт администратор, решение о правах — здесь ----------------
 
 /** Кто администратор песочницы: группа из IdP или группа песочницы с тем же именем. */
-async function requireSandboxAdmin(req: Request, operation: string, requestId: string): Promise<string> {
+async function requireSandboxAdmin(req: Request, operation: string, requestId: string, tool = 'groups'): Promise<string> {
   const identity = await identityOf(req.header(IDENTITY_HEADER), 'portal').catch(() => null);
   const actor = identity?.actor ?? null;
   const groups = actor ? [...identity!.groups, ...(await groupsOf(actor))] : [];
   if (!actor || !groups.includes(ADMINS)) {
     const reason = actor ? `${actor} не в группе ${ADMINS}` : 'нужна личность человека (X-Sandbox-Identity)';
-    await audit({ requestId, actor: actor ?? '(unknown)', tool: 'groups', operation, agentInChain: false, allowed: false, reason });
+    await audit({ requestId, actor: actor ?? '(unknown)', tool, operation, agentInChain: false, allowed: false, reason });
     throw forbidden(reason);
   }
   return actor;
 }
+
+// Изменения источников делает портал через Gitea PR. Гейтвей проверяет администратора до вызова Gitea
+// и отдельно принимает запись аудита после создания PR; секреты и прямой записи в main у портала нет.
+function sourceOperation(value: unknown): 'source.create' | 'source.delete' {
+  if (value !== 'source.create' && value !== 'source.delete') throw badRequest('operation должен быть source.create или source.delete');
+  return value;
+}
+
+function sourceName(value: unknown): string {
+  const source = String(value ?? '').trim();
+  if (!/^[a-z][a-z0-9]*(-[a-z0-9]+)*$/.test(source) || source.length > 64) throw badRequest('некорректный source');
+  return source;
+}
+
+app.post('/v1/admin/sources/authorize', route(async (req, res) => {
+  requireAdmin(req, 'sources.manage');
+  const operation = sourceOperation(req.body?.operation);
+  const source = sourceName(req.body?.source);
+  const actor = await requireSandboxAdmin(req, operation, res.locals.requestId as string, 'sources');
+  res.json({ actor, operation, source });
+}));
+
+app.post('/v1/admin/sources/audit', route(async (req, res) => {
+  requireAdmin(req, 'sources.manage');
+  const operation = sourceOperation(req.body?.operation);
+  const source = sourceName(req.body?.source);
+  const detail = String(req.body?.detail ?? '').trim();
+  if (!detail || detail.length > 500) throw badRequest('нужен detail — ссылка и номер PR, до 500 символов');
+  const requestId = res.locals.requestId as string;
+  const actor = await requireSandboxAdmin(req, operation, requestId, 'sources');
+  await audit({ requestId, actor, tool: 'sources', operation, agentInChain: false, allowed: true, reason: `${source}: ${detail}` });
+  res.json({ ok: true });
+}));
 
 app.get('/v1/admin/groups', route(async (req, res) => {
   requireAdmin(req, 'groups.read');

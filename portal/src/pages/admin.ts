@@ -16,6 +16,7 @@ const OPERATION: Record<string, string> = {
   'group.member_add': 'участник добавлен', 'group.member_remove': 'участник убран',
   'key.issue': 'выпущен ключ', 'key.revoke': 'отозван ключ', 'key.revoke_all': 'отозваны все ключи',
   'key.denied': 'отказ по ключу',
+  'source.create': 'создание источника', 'source.delete': 'удаление источника',
 };
 
 function groupCard(g: Group): string {

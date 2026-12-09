@@ -1,0 +1,10 @@
+# Автоматические сертификаты на внешнем nginx через ограниченный SSH + sudo.
+# Ключ остаётся локальным файлом и монтируется read-only; в git он не попадает.
+services:
+  deployer:
+    environment:
+      SANDBOX_SCHEME: ${SANDBOX_SCHEME:-http}
+      SANDBOX_TLS_SSH_TARGET: ${SANDBOX_TLS_SSH_TARGET:?укажите deploy@хост внешнего nginx}
+      SANDBOX_TLS_SSH_KEY: /run/sandbox-tool-tls/id
+    volumes:
+      - ${SANDBOX_TLS_SSH_KEY:?укажите путь к локальному SSH-ключу}:/run/sandbox-tool-tls/id:ro

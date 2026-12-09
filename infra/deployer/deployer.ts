@@ -18,9 +18,14 @@
  * Без npm-зависимостей: fetch, git, node:http.
  */
 import http from 'node:http';
+import { diagnoseLog, findPipeline, runUrl, type ActionTask } from '../ci-diagnostics.ts';
+import { actionsReader } from './actions.ts';
+import { syncFrameworkPackages } from './framework-packages.ts';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { findFirstIssue, mergedFirstIssuePull, withRevisionProgress, type FirstIssueDetails, type IssuePull, type RevisionProgress } from '../tool-issue.ts';
+import { readToolTlsConfig, requestToolTls, toolTlsHost } from './tool-tls.ts';
 
 const GITEA_URL = process.env.GITEA_URL ?? 'http://gitea:3000';
 const REPO = 'platform/internal-tools'; // монорепозиторий платформы: только публикация пакетов каркаса
@@ -38,8 +43,12 @@ const PREVIEW_STALE_DAYS = Number(process.env.PREVIEW_STALE_DAYS ?? 7);
 const NOTIFIER_URL = process.env.NOTIFIER_URL ?? 'http://notifier:8080';
 const NOTIFY_TOKEN = process.env.NOTIFY_DEPLOYER_TOKEN ?? '';
 const GITEA_PUBLIC = process.env.GITEA_PUBLIC_URL ?? 'http://localhost:13000';
+const DOMAIN = process.env.SANDBOX_DOMAIN ?? 'tools.localhost';
+const toolTls = readToolTlsConfig(process.env);
+const deployerOrigin = process.env.DEPLOYER_PUBLIC_URL ? new URL(PUBLIC_URL) : new URL('http://localhost:18000');
 // Сервисные учётки Gitea — не люди: уведомления об их коммитах идут по e-mail автора и владельцам тулов.
 const SERVICE_USERS = new Set(['sandbox-agent', 'sandbox-deployer', 'sandbox-admin', process.env.GITEA_DEPLOYER_USER]);
+const readJob = actionsReader(GITEA_URL, GITEA_PUBLIC, process.env.GITEA_DEPLOYER_USER!, process.env.GITEA_DEPLOYER_PASSWORD!);
 const CI_CONTEXT = 'tools / pipeline (push)';
 const DEPLOY_CONTEXT = 'sandbox / deploy';
 
@@ -68,16 +77,21 @@ const deployFile = (sha: string) => join(STATE_DIR, 'deploys', `${sha}.json`);
 const saveDeploy = (d: Deploy) => writeFileSync(deployFile(d.sha), JSON.stringify(d));
 const loadDeploy = (sha: string): Deploy | null => (existsSync(deployFile(sha)) ? JSON.parse(readFileSync(deployFile(sha), 'utf8')) as Deploy : null);
 
+// TLS не считается частью сборки: при сбое ACME тул остаётся развёрнутым, а попытка повторяется с паузой.
+const TLS_FILE = join(STATE_DIR, 'tool-tls.json');
+const tlsReady: Record<string, string> = existsSync(TLS_FILE) ? JSON.parse(readFileSync(TLS_FILE, 'utf8')) : {};
+const tlsRetry = new Map<string, number>();
+
 // ---------- Gitea -------------------------------------------------------------------------
 
-async function gitea<T>(path: string, body?: unknown, repo?: string): Promise<T> {
+async function gitea<T>(path: string, body?: unknown, repo?: string, method = body ? 'POST' : 'GET'): Promise<T> {
   const res = await fetch(`${GITEA_URL}/api/v1${repo ? `/repos/${repo}` : ''}${path}`, {
-    method: body ? 'POST' : 'GET',
+    method,
     headers: { Authorization: `Basic ${GITEA_AUTH}`, 'Content-Type': 'application/json' },
     body: body ? JSON.stringify(body) : undefined,
   });
   if (!res.ok) throw new Error(`Gitea ${repo ?? ''}${path}: ${res.status} ${await res.text().catch(() => '')}`.trim());
-  return (await res.json()) as T;
+  return ((res.headers.get('content-type') ?? '').includes('json') ? await res.json() : await res.text()) as T;
 }
 
 /** Тулы — репозитории с topic sandbox-tool. Деплоер видит те, куда его допустили при создании. */
@@ -88,6 +102,57 @@ async function toolRepos(): Promise<string[]> {
 
 interface Branch { name: string; commit: { id: string; timestamp: string } }
 interface CombinedStatus { statuses: { context: string; status: string }[] | null }
+
+const nextIssueCheck = new Map<string, number>();
+
+async function syncToolIssue(repo: string, branch: Branch | undefined, expired: boolean) {
+  if ((nextIssueCheck.get(repo) ?? 0) > Date.now()) return;
+  nextIssueCheck.set(repo, Date.now() + 15_000);
+  const issue = await findFirstIssue((path) => gitea<FirstIssueDetails[]>(path, undefined, repo));
+  if (!issue || issue.state !== 'open') return;
+  for (let page = 1; ; page++) {
+    const pulls = await gitea<IssuePull[]>(`/pulls?state=closed&limit=50&page=${page}`, undefined, repo);
+    if (!pulls.length) break;
+    if (pulls.some((pull) => mergedFirstIssuePull(pull, repo, issue.number))) {
+      await gitea(`/issues/${issue.number}`, { state: 'closed' }, repo, 'PATCH');
+      return;
+    }
+  }
+  if (!branch) return;
+  const sha = branch.commit.id;
+  const progress: RevisionProgress = { sha, state: expired ? 'expired' : 'waiting_ci' };
+  if (!expired) {
+    const run = await findPipeline(async page => (await gitea<{ workflow_runs: ActionTask[] }>(
+      '/actions/tasks?limit=50&page=' + page, undefined, repo)).workflow_runs, branch.name, sha);
+    if (run) {
+      progress.ci = runUrl(run, GITEA_PUBLIC, repo);
+      if (['failure', 'cancelled', 'skipped'].includes(run.status)) {
+        progress.state = 'ci_failed';
+        progress.status = run.status;
+        Object.assign(progress, await readJob(repo, run, 'Basic ' + GITEA_AUTH));
+      } else if (run.status === 'success') {
+        progress.state = 'waiting_deploy';
+        const deploy = loadDeploy(sha);
+        if (deploy?.repo === repo && deploy.branch === branch.name) {
+          const tool = repo.split('/')[1]!;
+          if (deploy.state === 'success' && deploy.log.includes(`▶ ${tool} `)) {
+            progress.state = 'ready';
+            const port = deployerOrigin.port ? `:${deployerOrigin.port}` : '';
+            progress.preview = `${deployerOrigin.protocol}//${tool}--preview.${DOMAIN}${port}`;
+          } else if (['failure', 'skipped', 'success'].includes(deploy.state)) {
+            progress.state = 'deploy_failed';
+            progress.diagnostics = `${PUBLIC_URL}/deploys/${sha}`;
+            Object.assign(progress, diagnoseLog(deploy.log, 'Выкатка превью'));
+          }
+        }
+      } else progress.status = run.status;
+    }
+  }
+  const body = withRevisionProgress(issue.body, `${GITEA_PUBLIC}/${repo}/commit/${sha}`, progress);
+  if (body === issue.body) return;
+  const current = await gitea<Branch>(`/branches/${encodeURIComponent(branch.name)}`, undefined, repo);
+  if (current.commit.id === sha) await gitea(`/issues/${issue.number}`, { body }, repo, 'PATCH');
+}
 
 async function ciStatus(repo: string, sha: string): Promise<string | null> {
   const s = await gitea<CombinedStatus>(`/commits/${sha}/status`, undefined, repo);
@@ -140,6 +205,33 @@ async function notifyFailure(d: Deploy): Promise<void> {
     subject: `Выкатка ${d.branch === 'main' ? 'прода' : `ветки ${d.branch}`} упала: ${d.repo}`,
     text: `Коммит ${d.sha.slice(0, 7)}: ${reason}. Полный лог — по ссылке; агенту — get_logs. ${d.branch === 'main' ? 'Прод остался на предыдущей версии.' : 'Превью не обновилось.'}`,
   });
+}
+
+async function syncToolTls(repo: string, branch: string): Promise<void> {
+  if (!toolTls.enabled) return;
+  const host = toolTlsHost(repo, branch, toolTls.domain);
+  if (!host || tlsReady[host] || (tlsRetry.get(host) ?? 0) > Date.now()) return;
+  log({ type: 'tool_tls_started', repo, branch, host });
+  let result: { ok: boolean; output: string };
+  try {
+    result = await requestToolTls(toolTls, host);
+  } catch (error) {
+    result = { ok: false, output: (error as Error).message };
+  }
+  if (!result.ok) {
+    tlsRetry.set(host, Date.now() + 5 * 60_000);
+    log({ type: 'tool_tls_failed', repo, branch, host, error: result.output.slice(-2000) });
+    const owner = ownerOf(repo);
+    await notify({
+      to: [...(owner ? [owner] : []), 'sandbox-admins'], event: 'tool.tls_failed', key: `tool-tls:${host}`,
+      link: `https://${host}`, subject: `Не удалось выпустить сертификат: ${host}`,
+      text: 'Инструмент выкачен, но внешний HTTPS пока не готов. Деплоер повторит запрос через 5 минут. Подробности — в журнале деплоера.',
+    });
+    return;
+  }
+  tlsReady[host] = new Date().toISOString();
+  writeFileSync(TLS_FILE, JSON.stringify(tlsReady, null, 2));
+  log({ type: 'tool_tls_ready', repo, branch, host });
 }
 
 interface Pull { number: number; title: string; html_url: string; head: { ref: string; sha: string } }
@@ -350,6 +442,7 @@ async function sweep(): Promise<void> {
 
   // Тулы: репозитории с topic sandbox-tool.
   const repos = await toolRepos();
+  for (const repo of nextIssueCheck.keys()) if (!repos.includes(repo)) nextIssueCheck.delete(repo);
   await dropGoneRepos(new Set(repos));
   const staleBefore = Date.now() - PREVIEW_STALE_DAYS * 86_400_000;
   for (const repo of repos) {
@@ -361,9 +454,15 @@ async function sweep(): Promise<void> {
     await dropGone(repo, alive, stale);
     wanted.sort((a, b) => Number(b.name === 'main') - Number(a.name === 'main'));
     for (const b of wanted) {
-      if (!alive.has(b.name) || done[`${repo}:${b.name}`] === b.commit.id) continue;
-      await process1(repo, b.name, b.commit.id);
+      if (!alive.has(b.name)) continue;
+      if (done[`${repo}:${b.name}`] !== b.commit.id) await process1(repo, b.name, b.commit.id);
+      if (done[`${repo}:${b.name}`] === b.commit.id && loadDeploy(b.commit.id)?.state === 'success') {
+        await syncToolTls(repo, b.name).catch((e: Error) => log({ type: 'tool_tls_failed', repo, branch: b.name, error: e.message }));
+      }
     }
+    const preview = wanted.find((b) => b.name === `preview/${tool}`);
+    await syncToolIssue(repo, preview, !!preview && !alive.has(preview.name))
+      .catch((e: Error) => log({ type: 'issue_sync_failed', repo, error: e.message }));
     await notifyPendingPulls(repo).catch((e: Error) => log({ type: 'pulls_check_failed', repo, error: e.message }));
   }
   await dropLegacyPreviews().catch((e: Error) => log({ type: 'legacy_cleanup_failed', error: e.message }));
@@ -402,6 +501,23 @@ http
       return;
     }
     const url = new URL(req.url ?? '/', 'http://deployer');
+    const ci = /^\/ci\/([a-z0-9][a-z0-9-]{0,62})\/([0-9a-f]{40})$/.exec(url.pathname);
+    if (ci) {
+      const authorization = req.headers.authorization;
+      if (!authorization?.startsWith('Basic ')) return void json(401, { error: 'unauthorized' });
+      const repo = 'platform/' + ci[1];
+      try {
+        // Check the caller's Actions access to this private repo and SHA before resolving a job ID.
+        const task = await findPipeline(async page => {
+          const response = await fetch(GITEA_URL + '/api/v1/repos/' + repo + '/actions/tasks?limit=50&page=' + page,
+            { headers: { authorization }, redirect: 'error', signal: AbortSignal.timeout(10000) });
+          if (!response.ok) throw Object.assign(new Error('Gitea Actions'), { status: response.status });
+          return (await response.json()).workflow_runs;
+        }, 'preview/' + ci[1], ci[2]);
+        if (!task) return void json(404, { error: 'no_run' });
+        return void json(200, await readJob(repo, task, authorization));
+      } catch (e) { return void json((e as { status?: number }).status ?? 502, { error: 'actions_unavailable' }); }
+    }
     const logsMatch = url.pathname.match(/^\/logs\/([a-z0-9][a-z0-9-]{0,80})$/);
     if (logsMatch) {
       if (!(await giteaUser(req.headers.authorization))) {
@@ -435,7 +551,13 @@ http
   .listen(8080);
 
 log({ type: 'started', poll_seconds: POLL_MS / 1000, handled: Object.keys(done).length });
+let nextPackageSync = 0;
 const loop = async () => {
+  if (Date.now() >= nextPackageSync) {
+    nextPackageSync = Date.now() + 60_000;
+    await syncFrameworkPackages('/framework-packages', process.env.NPM_REGISTRY_URL ?? GITEA_URL + '/api/packages/platform/npm', 'Basic ' + GITEA_AUTH)
+      .catch((e: Error) => log({ type: 'framework_packages_unavailable', error: e.message }));
+  }
   await sweep().catch((e: Error) => log({ type: 'error', error: e.message }));
   setTimeout(loop, POLL_MS);
 };

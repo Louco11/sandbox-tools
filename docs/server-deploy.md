@@ -67,6 +67,37 @@ make internet-off                               # обратно на HTTP:18000
 
 Скрипт: `infra/internet.sh`. DNS wildcard и проброс 80/443 — руками; без них SSO снаружи не заработает.
 
+**Автоматические сертификаты за внешним nginx.** Если TLS терминирует nginx на VPS, а песочница доступна ему через
+туннель на `127.0.0.1:18000`, деплоер может сам выпускать отдельный сертификат для каждого прода и превью. На VPS нужны
+nginx, Certbot с `webroot` и каталог `/var/www/certbot`; HTTP ACME-challenge должен доходить до этого каталога.
+Один раз скопируйте `infra/deployer/install-tool-tls.sh`, `tool-tls.sh` и `tool-tls.conf` в один каталог на VPS и
+запустите под root:
+
+```bash
+sh install-tool-tls.sh sandbox.example.com
+```
+
+Установщик кладёт обработчик в `/usr/local/sbin/sandbox-tool-tls`, шаблон vhost — в
+`/usr/local/share/sandbox-tool-tls/`, а пользователю `deploy` разрешает через sudo без пароля только этот обработчик
+с аргументом. Создайте отдельный SSH-ключ деплоера, добавьте публичную часть в `authorized_keys` пользователя `deploy`
+и задайте на машине песочницы в `.env` (другие Compose-слои сохраните в `COMPOSE_FILE`):
+
+```
+COMPOSE_FILE=docker-compose.yml:docker-compose.tool-tls.yml
+SANDBOX_SCHEME=https
+SANDBOX_DOMAIN=sandbox.example.com
+SANDBOX_TLS_SSH_TARGET=deploy@nginx.example.com
+SANDBOX_TLS_SSH_KEY=/absolute/path/to/deployer-id
+```
+
+Приватный ключ не коммитится и монтируется в deployer только для чтения. После успешной выкатки штатных веток `main`
+и `preview/<тул>` обработчик выпускает сертификат точного имени и создаёт nginx vhost с проксированием на
+`127.0.0.1:18000`. Уже существующий vhost не перезаписывается. Ошибка ACME или SSH не откатывает выкатку: владелец и
+администраторы получают уведомление, деплоер повторяет попытку не чаще одного раза в 5 минут.
+
+**Проверка:** после выкатки в журнале deployer есть `tool_tls_ready`, `https://<тул>.<домен>` и
+`https://<тул>--preview.<домен>` открываются без `curl -k`, а `nginx -t` на VPS зелёный.
+
 ### Ш2. Keycloak в боевом режиме
 
 Сейчас `start-dev` с файловой БД — для сервера не годится.

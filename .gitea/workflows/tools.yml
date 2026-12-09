@@ -30,5 +30,8 @@ jobs:
       - name: Контракт допуска (tool.yaml против реестра)
         run: node packages/manifest/src/cli.ts
 
+      - name: Тесты платформы
+        run: npm run test:platform
+
       - name: Типы
         run: npm run typecheck

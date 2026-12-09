@@ -108,8 +108,8 @@ export function renderTool(p: {
   actor: string | null; notice: string | null; problem: string | null; errors: Error[];
 }): string {
   const { name, t, m, meta, registry } = p;
-  const owner = t?.owner ?? m?.owner ?? '—';
-  const owners = t?.owners;
+  const owner = t?.owner || p.previews[0]?.owner || m?.owner || '—';
+  const owners = t?.owners?.length ? t.owners : p.previews[0]?.owners;
   const alive = t && !t.revoked_at && days(t.expires_at) > 0;
   const writeIds = t?.writes ?? m?.writes ?? [];
   const writes = writeIds.map((w) => {
@@ -130,10 +130,10 @@ export function renderTool(p: {
       : `<form method="post" action="/extend" class="pt-inline" style="margin:0"><input type="hidden" name="instance" value="${esc(name)}"><input type="hidden" name="back" value="/tools/${esc(name)}"><button class="sx-btn">Продлить на ${m?.ttl_days ?? 30} дн.</button></form>`;
   // Постороннему — только что это за тул и чей он: состав источников и прав записи ему видеть незачем.
   const about = !p.allowed && !p.mayManage
-    ? `<div class="sx-card pt-tool"><div class="pt-head"><h2>О туле</h2>${badge('warn', 'вам не открыт')}</div>
+    ? `<div class="sx-card pt-tool"><div class="pt-head"><h2>О туле</h2>${p.previews.length ? badge('info', 'превью') : badge('warn', 'вам не открыт')}</div>
        <div class="pt-facts"><div><b>инстанс</b><code>${esc(name)}</code></div>
          <div><b>владелец</b>${esc(owner)}</div></div>
-       <p class="pt-desc" style="max-width:56ch">${esc(meta?.description ?? 'описание появится, когда вам откроют тул')}</p></div>`
+       <p class="pt-desc" style="max-width:56ch">${esc(meta?.description || (p.previews.length ? 'Доступно превью инструмента.' : 'описание появится, когда вам откроют тул'))}</p></div>`
     // Факты — короткими карточками в несколько колонок, списки — вниз на всю ширину: широкие колонки
     // «поле — длинный текст» читать невозможно (П5).
     : `<div class="sx-card pt-tool"><div class="pt-head"><h2>О туле</h2>${alive ? `<a class="sx-btn primary" href="${TOOL_URL(name)}">Открыть</a>` : badge('bad', 'не работает')}</div>
@@ -151,6 +151,7 @@ export function renderTool(p: {
     ? `<div class="sx-card pt-tool"><div class="pt-head"><h2>Что умеет</h2><span class="sx-muted">действия — они же инструменты агента</span></div>
       <table class="pt-table">${meta.actions.map((a) => `<tr><td><code>${esc(a.name)}</code></td><td>${esc(a.description)}</td></tr>`).join('')}</table></div>` : '';
   const log = p.deploy?.log ? deployLogFor(p.deploy.log, name) : '';
+  const previewLinks = p.previews.map(v => '<div><a href="' + TOOL_URL(v.name) + '">' + esc(v.name) + '</a></div>').join('');
   const dev = `<div class="sx-card pt-tool"><div class="pt-head"><h2>Разработчику</h2></div>
     <div class="pt-sec"><b>Превью · ${p.previews.length}</b>${p.previews.map((v) => `<div><a href="${TOOL_URL(v.name)}">${esc(v.name)}</a> <span class="sx-muted">ещё ${days(v.expires_at)} дн.</span></div>`).join('') || '<div class="sx-muted">нет</div>'}</div>
     <div class="pt-sec"><b>Изменения в ветках · ${p.branches.length}</b>${p.branches.map((b) => branchLine(b, p.previews)).join('') || '<div class="sx-muted">нет — всё в main</div>'}</div>
@@ -160,6 +161,6 @@ export function renderTool(p: {
   return layout({
     title: meta?.title ?? name, active: 'catalog', actor: p.actor, notice: p.notice, problem: p.problem, errors: p.errors,
     lead: meta?.description ?? (t || m ? 'описание недоступно — тул не отвечает' : 'такого тула нет'),
-    body: `<div class="pt-grid">${p.mayManage ? requestsBlock(name, p.requests) : ''}${about}${accessBlock(name, p.access, p.mayManage, p.actor, p.allowed, p.myRequest)}${p.allowed ? `${actions}${connectBlock(name, p.actor)}${activityBlock(name, p.activity, p.last)}${dev}` : ''}</div>`,
+    body: `<div class="pt-grid">${p.mayManage ? requestsBlock(name, p.requests) : ''}${about}${accessBlock(name, p.access, p.mayManage, p.actor, p.allowed, p.myRequest)}${p.allowed ? `${actions}${connectBlock(name, p.actor)}${activityBlock(name, p.activity, p.last)}${dev}` : previewLinks ? `<div class="sx-card pt-tool"><h2>Превью</h2>${previewLinks}</div>` : ''}</div>`,
   });
 }

@@ -6,6 +6,7 @@
     "packages/*",
     "gateway",
     "mcp-sandbox",
+    "portal",
     "connectors/*",
     "infra/identity"
   ],
@@ -13,7 +14,9 @@
     "node": ">=22.18"
   },
   "scripts": {
-    "typecheck": "tsc -p tsconfig.json"
+    "typecheck": "tsc -p tsconfig.json",
+    "test:portal": "node --test portal/test/*.test.ts",
+    "test:platform": "node --test portal/test/*.test.ts mcp-sandbox/test/*.test.ts"
   },
   "devDependencies": {
     "@types/node": "^22.20.3",

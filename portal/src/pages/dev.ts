@@ -9,7 +9,8 @@ export function render(data: {
   actor: string | null; notice: string | null; problem: string | null;
 }): string {
   const gw = data.gw instanceof Error ? [] : data.gw;
-  const main = data.main instanceof Error ? new Map<string, Manifest>() : data.main;
+  const manifests = data.main instanceof Error ? new Map<string, Manifest>() : data.main;
+  const main = new Map([...manifests].filter(([, m]) => !m.draft));
   const repo = data.repo instanceof Error ? { branches: [], merged: [], pulls: [] } : data.repo;
   const errors = [data.gw, data.main, data.repo, data.local].filter((e): e is Error => e instanceof Error);
 
@@ -17,7 +18,7 @@ export function render(data: {
   const previewsOf = (tool: string) => gw.filter((t) => t.name.startsWith(`${tool}--`));
   const branchesOf = (tool: string) => repo.branches.filter((b) => b.tools.includes(tool));
   const inBranches = new Set(repo.branches.flatMap((b) => b.tools));
-  const names = [...new Set([...main.keys(), ...inBranches])].sort();
+  const names = [...new Set([...manifests.keys(), ...inBranches])].sort();
   // Регистрации в гейтвее без кода ни в main, ни в ветках — например, после make demo-gateway.
   const orphans = [...prod.values()].filter((t) => !main.has(t.name) && !inBranches.has(t.name));
   const frameworkBranches = repo.branches.filter((b) => b.framework.length > 0);
@@ -68,7 +69,7 @@ export function render(data: {
     const t = prod.get(name);
     const branches = branchesOf(name);
     const where = m ? '' : badge('warn', 'только в ветке', 'тула ещё нет в main — появится после мержа PR');
-    const owner = m?.owner ?? t?.owner ?? previewsOf(name)[0]?.owner ?? '—';
+    const owner = m?.owner || t?.owner || previewsOf(name)[0]?.owner || manifests.get(name)?.owner || '—';
     return `<div class="sx-card pt-tool">
       <div class="pt-head">
         <h2>${t && !t.revoked_at ? `<a href="${TOOL_URL(name)}">${esc(name)}</a>` : esc(name)} ${where}</h2>

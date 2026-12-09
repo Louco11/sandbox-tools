@@ -23,6 +23,8 @@ import { sync as syncAgentConfigs } from '../../infra/agents/sync.ts';
 import { loadKey, KEY_ENV } from '../../infra/mcp-key.ts';
 
 import { revisionFiles, submitRevision } from './revision.ts';
+import { diagnoseLog, unavailable, findPipeline, runUrl, type ActionTask, type Diagnostic } from '../../infra/ci-diagnostics.ts';
+import { findFirstIssue, withFirstIssueReference, withRevisionProgress, type FirstIssueDetails, type RevisionProgress } from '../../infra/tool-issue.ts';
 
 const ROOT = resolve(import.meta.dirname, '..', '..');
 
@@ -48,6 +50,27 @@ const PUBLIC_PORT = '18000';
 const SCHEME = process.env.SANDBOX_SCHEME ?? 'http';
 const PORT_SUFFIX = process.env.SANDBOX_PORT_SUFFIX ?? `:${PUBLIC_PORT}`;
 const origin = (host: string) => `${SCHEME}://${host}${PORT_SUFFIX}`;
+
+const taskSchema = z.object({
+  goal: z.string().trim().min(1).max(4000).describe('цель первой версии'),
+  requirements: z.array(z.string().trim().min(1).max(1000)).min(1).max(30).describe('требования к реализации'),
+  acceptance_criteria: z.array(z.string().trim().min(1).max(1000)).min(1).max(30).describe('проверяемые критерии приёмки'),
+});
+
+interface FirstIssue { number: number; url: string }
+interface ProvisionedRepo {
+  status: 'ok' | 'partial_success'; repo: string; html_url: string; clone_url: string;
+  existing: boolean; issue: FirstIssue | null; base_sha?: string; issue_error?: string; retry?: string;
+}
+
+class GiteaError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
 
 function run(cmd: string, args: string[], cwd = ROOT) {
   const r = spawnSync(cmd, args, { cwd, encoding: 'utf8', env: { ...process.env, FORCE_COLOR: '0' } });
@@ -126,6 +149,16 @@ function platformServer(remote?: { key: string; forge: Forge }) {
     return Buffer.from(`${f.user}:${f.token}`).toString('base64');
   };
 
+  async function provision(input: Record<string, unknown>): Promise<ProvisionedRepo> {
+    const res = await fetch(`${IDENTITY_URL}/forge/repo`, {
+      method: 'POST', headers: { Authorization: `Bearer ${key()}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(input), signal: AbortSignal.timeout(90_000),
+    });
+    const result = await res.json().catch(() => ({})) as ProvisionedRepo & { error?: string };
+    if (!res.ok || !result.clone_url) throw new Error(result.error ?? `создание репозитория: ${res.status}`);
+    return result;
+  }
+
   async function gitea<T>(path: string, init?: { method: string; body: unknown }, repo = REPO): Promise<T> {
     const res = await fetch(`${GITEA_URL}/api/v1/repos/${repo}${path}`, {
       method: init?.method ?? 'GET',
@@ -133,24 +166,20 @@ function platformServer(remote?: { key: string; forge: Forge }) {
       body: init ? JSON.stringify(init.body) : undefined,
       signal: AbortSignal.timeout(15_000),
     });
-    if (!res.ok) throw new Error(`Gitea ${repo}${path}: ${res.status} ${await res.text().catch(() => '')}`.trim());
+    if (!res.ok) throw new GiteaError(res.status, `Gitea ${repo}${path}: ${res.status} ${await res.text().catch(() => '')}`.trim());
     const type = res.headers.get('content-type') ?? '';
     return (type.includes('json') ? await res.json() : await res.text()) as T;
   }
 
-  interface Run {
-    id: number;
-    run_number: number;
-    status: string;
-    head_sha: string;
-    head_branch: string;
+  function pipeline(repo: string, branch: string, sha?: string) {
+    return findPipeline(async page => (await gitea<{ workflow_runs: ActionTask[] }>(
+      '/actions/tasks?limit=50&page=' + page, undefined, repo)).workflow_runs, branch, sha);
   }
 
-  async function waitRun(sha: string, repo: string, timeoutMs = 10 * 60_000): Promise<Run> {
+  async function waitRun(sha: string, repo: string, timeoutMs = 10 * 60_000): Promise<ActionTask> {
     const until = Date.now() + timeoutMs;
     while (Date.now() < until) {
-      const { workflow_runs } = await gitea<{ workflow_runs: Run[] }>('/actions/tasks?limit=50', undefined, repo);
-      const r = workflow_runs.find((w) => w.head_sha === sha);
+      const r = await pipeline(repo, 'preview/' + repo.split('/')[1], sha);
       if (r && ['success', 'failure', 'cancelled', 'skipped'].includes(r.status)) return r;
       await new Promise((res) => setTimeout(res, 3000));
     }
@@ -180,17 +209,12 @@ function platformServer(remote?: { key: string; forge: Forge }) {
     throw new Error('деплоер не закончил выкатку за 10 минут');
   }
 
-  async function runLog(r: Run, repo: string): Promise<string> {
-    // Лог джобы в Gitea может появиться позже статуса прогона (или не сохраниться у успешных):
-    // для ответа агенту это некритично — покажем хотя бы итог прогона.
-    const raw = await gitea<string>(`/actions/jobs/${r.id}/logs`, undefined, repo).catch(() => '');
-    if (!raw) return `CI: ${r.status} (лог джобы недоступен)`;
-    return raw
-      .split('\n')
-      .map((l) => l.replace(/^\S+Z /, ''))
-      .filter((l) => /✓|✗|тулов прошли|▶|допуск:|образ:|готово за|web:|mcp:|^\s{4}\S|error TS|не допустил|не поднялся|деплоить нечего|Error:/.test(l))
-      .filter((l) => !l.startsWith('::'))
-      .join('\n');
+  async function runLog(task: ActionTask, repo: string): Promise<Diagnostic> {
+    try {
+      const response = await fetch(DEPLOYER_URL + '/ci/' + repo.split('/')[1] + '/' + task.head_sha, {
+        headers: { Authorization: 'Basic ' + await forgeAuth() }, redirect: 'error', signal: AbortSignal.timeout(30000) });
+      return response.ok ? await response.json() as Diagnostic : unavailable(response.status);
+    } catch { return unavailable(); }
   }
 
   // ---------- сервер -----------------------------------------------------------------
@@ -215,14 +239,14 @@ function platformServer(remote?: { key: string; forge: Forge }) {
   server.registerTool(
     'scaffold_tool',
     {
-      description: remote
-        ? 'Создать защищённый репозиторий тула и получить шаблон, правила и базовый SHA для submit_revision'
-        : 'Создать тул: новый репозиторий platform/<name> в Gitea (сервис личности, с защитой main) с шаблоном tool.yaml, src/server.ts, ui/app.tsx и CI; локально клонируется в tools/<name>. Манифест сразу проверяется против реестра',
+      description: 'Подготовить защищённый репозиторий тула и одну задачу на первую версию. Передайте цель, требования и критерии приёмки в task. Покажите человеку ссылку на репозиторий и Issue URL. Повтор с тем же name возвращает ту же задачу.'
+        + (remote ? ' Возвращает шаблон и базовый SHA для submit_revision.' : ' Клонирует репозиторий в tools/<name>.'),
       inputSchema: {
         name: nameSchema.describe('slug тула, например team-workload-report'),
         title: z.string().min(3).describe('название для людей'),
         description: z.string().min(10).describe('какую задачу бизнеса решает'),
-        owner: z.string().min(2).describe('логин человека-владельца, отвечает за продление'),
+        task: taskSchema.optional().describe('задача на первую версию. Без поля задача формируется из title и description'),
+        owner: z.string().min(2).optional().describe('владелец тула. По умолчанию человек, которому принадлежит личный ключ MCP'),
         sources: z.array(z.string()).describe('id источников из list_sources'),
         writes: z.array(z.string()).default([]).describe('id прав на запись из list_sources, если нужны'),
         ui_modes: z.array(z.enum(UI_MODES)).default(['web', 'mcp-app']),
@@ -234,7 +258,7 @@ function platformServer(remote?: { key: string; forge: Forge }) {
         const registry = loadRegistry(join(ROOT, 'registry', 'sources.yaml'));
         const manifest = {
           name: input.name,
-          owner: input.owner,
+          owner: input.owner ?? (await forgeAccess()).owner,
           ttl_days: input.ttl_days,
           sources: input.sources,
           writes: input.writes,
@@ -244,7 +268,6 @@ function platformServer(remote?: { key: string; forge: Forge }) {
         if (!check.ok) return fail(`Манифест не пройдёт контракт допуска:\n${check.errors.map((e) => `- ${e.path}: ${e.message}`).join('\n')}`);
 
         const dir = toolDir(input.name);
-        if (!remote && existsSync(dir)) return fail(`tools/${input.name} уже существует (локальный клон репозитория тула)`);
 
         // Файлы шаблона — в новый репозиторий platform/<name>; создаёт его сервис личности (шаг Б6),
         // у агента нет админских прав Gitea.
@@ -269,43 +292,49 @@ function platformServer(remote?: { key: string; forge: Forge }) {
           content: Buffer.from(`# начат: ${new Date().toISOString()}\n${stringify(manifest)}`, 'utf8').toString('base64'),
         });
 
-        const res = await fetch(`${IDENTITY_URL}/forge/repo`, {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${key()}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: input.name, title: input.title, description: input.description, files, preview_first: !!remote }),
-          signal: AbortSignal.timeout(30_000),
-        }).catch((e: Error) => {
-          throw new Error(`сервис личности недоступен (${IDENTITY_URL}): ${e.message}`);
-        });
-        const created = (await res.json().catch(() => ({}))) as { error?: string; repo?: string; html_url?: string; clone_url?: string };
-        if (!res.ok || !created.clone_url) return fail(created.error ?? `создание репозитория: ${res.status}`);
+        const created = await provision({ name: input.name, title: input.title, description: input.description, task: input.task,
+          files, preview_first: !!remote });
+        const issue = { status: created.status, issue: created.issue, issue_error: created.issue_error, retry: created.retry };
+        if (created.status === 'partial_success') return ok({ tool_id: input.name, repo: created.html_url, ...issue });
 
         if (remote) {
-          const { commit } = await gitea<Branch>('/branches/main', undefined, toolRepo(input.name));
           const text = (path: string) => Buffer.from(files.find((f) => f.path === path)!.content, 'base64').toString('utf8');
           return ok({
             tool_id: input.name,
             repo: created.html_url,
-            base_sha: commit.id,
+            base_sha: created.base_sha,
+            ...issue,
+            existing: created.existing,
             instructions: text('AGENTS.md'),
             files: ['tool.yaml', 'src/server.ts', 'ui/app.tsx'].map((path) => ({ path, content: text(path) })),
             next: 'Передайте готовые файлы в submit_revision, включая tool.yaml.',
           });
         }
 
-        const clone = run('git', [
-          '-c', 'credential.helper=', '-c', `http.extraHeader=Authorization: Basic ${await forgeAuth()}`,
-          'clone', created.clone_url, dir,
-        ]);
-        if (!clone.ok) return fail(`репозиторий ${created.repo} создан, но клон не удался:\n${clone.out}`);
+        if (!existsSync(dir)) {
+          const clone = run('git', [
+            '-c', 'credential.helper=', '-c', `http.extraHeader=Authorization: Basic ${await forgeAuth()}`,
+            'clone', created.clone_url, dir,
+          ]);
+          if (!clone.ok) return ok({ ...issue, status: 'partial_success', repo: created.html_url,
+            clone_error: 'Клон не удался. Повторите scaffold_tool для того же name.' });
+        } else {
+          const remoteUrl = run('git', ['config', '--get', 'remote.origin.url'], dir);
+          if (!remoteUrl.ok || remoteUrl.out !== created.clone_url) {
+            return ok({ ...issue, status: 'partial_success', repo: created.html_url,
+              clone_error: `Каталог tools/${input.name} занят другой рабочей копией.` });
+          }
+        }
 
         ensureNpmrc(dir);
         const install = run('npm', ['install', '--no-audit', '--no-fund'], dir);
-        if (!install.ok) return fail(`npm install не прошёл:\n${install.out}`);
+        if (!install.ok) return ok({ ...issue, status: 'partial_success', repo: created.html_url,
+          clone: relative(ROOT, dir), install_error: install.out, retry: 'Повторите scaffold_tool для того же name.' });
         // Новый тул сразу доступен всем агентам как MCP-сервер sandbox-<имя>.
         const agentConfigs = syncAgentConfigs();
 
         return ok({
+          ...issue,
           repo: created.repo,
           url: created.html_url,
           clone: relative(ROOT, dir),
@@ -324,6 +353,29 @@ function platformServer(remote?: { key: string; forge: Forge }) {
         });
       }),
   );
+
+  server.registerTool('recover_tool_issue', {
+    description: 'Восстановить задачу первой версии в существующем защищённом репозитории. Репозиторий и ветки сохраняются. Верните человеку Issue URL.',
+    inputSchema: {
+      name: nameSchema,
+      title: z.string().min(3).optional(),
+      description: z.string().min(10).optional(),
+      task: taskSchema.optional(),
+    },
+  }, ({ name, title, description, task }) => guard(async () => {
+    const created = await provision({ name, title: title ?? name,
+      description: description ?? `Реализовать первую версию инструмента ${name}.`, task, recover_issue: true });
+    const result = { status: created.status, repo: created.html_url, issue: created.issue, issue_error: created.issue_error, retry: created.retry };
+    if (!created.issue) return ok(result);
+    try {
+      const { commit } = await gitea<Branch>(`/branches/${encodeURIComponent(previewBranch(name))}`, undefined, toolRepo(name));
+      const progress = await revisionStatus(name, commit.id);
+      return ok({ ...result, ...progress, ...await syncFirstIssue(name, progress, created.issue) });
+    } catch (e) {
+      if (e instanceof GiteaError && e.status === 404) return ok(result);
+      return ok({ ...result, issue_error: (e as Error).message, retry: 'Повторите recover_tool_issue для того же name.' });
+    }
+  }));
 
   // ---------- коннекторы источников ---------------------------------------------------
 
@@ -443,14 +495,17 @@ function platformServer(remote?: { key: string; forge: Forge }) {
 
         const started = Date.now();
         const r = await waitRun(sha, repo);
-        const log = await runLog(r, repo);
-        const link = `${GITEA_URL}/${repo}/actions/runs/${r.run_number}`;
+        const log = r.status === 'success' ? undefined : await runLog(r, repo);
+        const link = runUrl(r, GITEA_PUBLIC, repo);
         const seconds = Math.round((Date.now() - started) / 1000);
-        if (r.status !== 'success') return fail(`CI: ${r.status} за ${seconds} с (${link})\n\n${log}`);
+        if (r.status !== 'success') return fail(`CI: ${r.status} за ${seconds} с (${log?.diagnostics ?? link})\n\n${log?.reason}\n${log?.log ?? ''}`);
 
         const d = await waitDeploy(sha);
         const total = Math.round((Date.now() - started) / 1000);
-        if (d.state !== 'success') return fail(`CI зелёный, выкатка: ${d.state} (${DEPLOYER_URL}/deploys/${sha})\n\n${d.log}`);
+        if (d.state !== 'success') {
+          const detail = diagnoseLog(d.log ?? '', 'Выкатка превью');
+          return fail(`CI зелёный, выкатка: ${d.state} (${DEPLOYER_URL}/deploys/${sha})\n${detail.reason}\n${detail.log ?? ''}`);
+        }
         // Зелёная выкатка, в которой этот тул не выкатился, — не успех: ссылку на несуществующее превью не отдаём.
         if (!(d.log ?? '').includes(`▶ ${name} `)) {
           return fail(
@@ -462,7 +517,7 @@ function platformServer(remote?: { key: string; forge: Forge }) {
         const url = origin(`${name}--preview.${DOMAIN}`);
         return ok({
           status: 'ok', ci_seconds: seconds, total_seconds: total, ci: link, preview: url, mcp: `${url}/mcp`, ttl: 'превью живёт до 7 дней',
-          log: `${log}\n\n--- выкатка ---\n${(d.log ?? '').trim()}`,
+          log: 'CI: success. Выкатка превью завершена.',
           next: `покажите превью человеку; когда он доволен — open_pull_request { name: "${name}" }`,
         });
       }),
@@ -480,31 +535,59 @@ function platformServer(remote?: { key: string; forge: Forge }) {
     if (!info.permissions?.push || !topics.includes('sandbox-tool')) throw new Error('нужен доступ на запись в репозиторий тула');
   }
 
-  async function revisionStatus(name: string, sha: string) {
+  const firstIssueOf = (repo: string) => findFirstIssue((path) => gitea<FirstIssueDetails[]>(path, undefined, repo));
+
+  function issueRef(repo: string, issue: FirstIssueDetails): FirstIssue {
+    return { number: issue.number, url: `${GITEA_PUBLIC}/${repo}/issues/${issue.number}` };
+  }
+
+  async function syncFirstIssue(name: string, progress: RevisionProgress, existing?: FirstIssue) {
+    const repo = toolRepo(name);
+    try {
+      const issue = existing ? await gitea<FirstIssueDetails>(`/issues/${existing.number}`, undefined, repo) : await firstIssueOf(repo);
+      if (!issue) return { issue: null, issue_notice: `Вызовите recover_tool_issue { name: "${name}" }, затем get_revision_status.` };
+      const head = await gitea<Branch>(`/branches/${encodeURIComponent(previewBranch(name))}`, undefined, repo);
+      if (issue.state === 'open' && head.commit.id === progress.sha && progress.state !== 'superseded') {
+        const body = withRevisionProgress(issue.body, `${GITEA_PUBLIC}/${repo}/commit/${progress.sha}`, progress);
+        if (body !== issue.body) await gitea(`/issues/${issue.number}`, { method: 'PATCH', body: { body } }, repo);
+      }
+      return { issue: issueRef(repo, issue) };
+    } catch (e) {
+      return { issue: existing ?? null, issue_error: (e as Error).message, issue_retry: 'Повторите get_revision_status для этого SHA.' };
+    }
+  }
+
+  async function revisionStatus(name: string, sha: string): Promise<RevisionProgress & { log?: string; base_sha?: string }> {
     const repo = toolRepo(name);
     const branch = previewBranch(name);
     const head = await gitea<Branch>(`/branches/${encodeURIComponent(branch)}`, undefined, repo);
-    if (head.commit.id !== sha) return { state: 'superseded', sha, base_sha: head.commit.id };
-    if (Date.parse(head.commit.timestamp) < Date.now() - 7 * 86400_000) return { state: 'expired', sha };
-    const { workflow_runs } = await gitea<{ workflow_runs: Run[] }>('/actions/tasks?limit=50', undefined, repo);
-    const run = workflow_runs.find((r) => r.head_sha === sha && r.head_branch === branch);
-    if (!run) return { state: 'waiting_ci', sha };
-    const ci = `${GITEA_PUBLIC}/${repo}/actions/runs/${run.run_number}`;
+    const superseded = head.commit.id !== sha;
+    if (!superseded && Date.parse(head.commit.timestamp) < Date.now() - 7 * 86400_000) return { state: 'expired', sha };
+    const run = await pipeline(repo, branch, sha);
+    const previous = { state: 'superseded', sha, base_sha: head.commit.id };
+    if (!run) return superseded ? previous : { state: 'waiting_ci', sha };
+    const ci = runUrl(run, GITEA_PUBLIC, repo);
     if (run.status !== 'success') {
       const finished = ['failure', 'cancelled', 'skipped'].includes(run.status);
-      return { state: finished ? 'ci_failed' : 'waiting_ci', sha, ci, status: run.status, log: finished ? await runLog(run, repo) : undefined };
+      const state = finished ? 'ci_failed' : 'waiting_ci';
+      return { sha, ci, status: run.status, ...(finished ? { diagnostics: ci, ...await runLog(run, repo) } : {}),
+        state, ...(superseded ? { ...previous, revision_state: state } : {}) };
     }
-    const deploy = await deployOf(sha);
+    if (superseded) return { ...previous, ci, status: run.status };
+    const diagnostics = `${origin(`deploy.${DOMAIN}`)}/deploys/${sha}`;
+    const deploy = await deployOf(sha).catch(() => null);
+    if (!deploy) return { state: 'waiting_deploy', sha, ci, diagnostics, reason: 'Деплоер недоступен, журнал выкатки получить не удалось.', log_available: false };
     if (deploy.repo !== repo || deploy.branch !== branch) return { state: 'waiting_deploy', sha, ci };
     if (deploy.state === 'success' && deploy.log?.includes(`▶ ${name} `)) {
       return { state: 'ready', sha, ci, preview: previewUrl(name) };
     }
     const failed = ['failure', 'skipped', 'success'].includes(deploy.state);
-    return { state: failed ? 'deploy_failed' : 'waiting_deploy', sha, ci, log: failed ? deploy.log : undefined };
+    return { state: failed ? 'deploy_failed' : 'waiting_deploy', sha, ci, diagnostics: failed ? diagnostics : undefined,
+      ...(failed ? diagnoseLog(deploy.log ?? '', 'Выкатка превью') : {}) };
   }
 
   if (remote) server.registerTool('submit_revision', {
-    description: 'Проверить файлы и отправить ревизию в единственную ветку превью. Для первой отправки включите tool.yaml. Для повтора запроса используйте тот же ключ.',
+    description: 'Проверить файлы, отправить ревизию в ветку превью и записать SHA в стартовую задачу. Для первой отправки включите tool.yaml. Для повтора используйте тот же ключ; затем проверяйте get_revision_status.',
     inputSchema: {
       tool_id: nameSchema,
       base_sha: shaSchema,
@@ -524,15 +607,19 @@ function platformServer(remote?: { key: string; forge: Forge }) {
         if (input.name !== tool_id) throw new Error('name в tool.yaml должен совпадать с tool_id');
       },
     });
-    return ok({ tool_id, sha, next: 'get_revision_status { tool_id, sha }' });
+    const progress = await revisionStatus(tool_id, sha).catch(() => ({ state: 'waiting_ci', sha }));
+    return ok({ tool_id, ...progress, ...await syncFirstIssue(tool_id, progress), next: 'get_revision_status { tool_id, sha }' });
   }));
 
   if (remote) server.registerTool('get_revision_status', {
-    description: 'Статус CI и выкатки конкретной ревизии; ссылка выдаётся после успешного деплоя',
+    description: 'Проверить CI и выкатку ревизии, получить упавший шаг, причину и очищенный фрагмент журнала, обновить стартовую задачу ссылками на прогон, превью или диагностику. Повторный опрос не добавляет комментарии.',
     inputSchema: { tool_id: nameSchema, sha: shaSchema },
   }, ({ tool_id, sha }) => guard(async () => {
     await requireTool(tool_id);
-    return ok(await revisionStatus(tool_id, sha));
+    const progress = await revisionStatus(tool_id, sha);
+    const diagnosticTool = progress.reason ? { url: origin(DOMAIN) + '/build/mcp', name: 'get_revision_status',
+      arguments: { tool_id, sha } } : undefined;
+    return ok({ ...progress, diagnostics_mcp: diagnosticTool, ...await syncFirstIssue(tool_id, progress) });
   }));
 
   if (!remote) server.registerTool(
@@ -559,10 +646,10 @@ function platformServer(remote?: { key: string; forge: Forge }) {
 
         let ci = 'нет прогонов';
         const repo = toolRepo(name);
-        const { workflow_runs } = await gitea<{ workflow_runs: Run[] }>('/actions/tasks?limit=50', undefined, repo);
-        const last = workflow_runs.find((w) => w.head_branch === `preview/${name}`);
+        const last = await pipeline(repo, 'preview/' + name);
         if (last) {
-          ci = `${last.status} (${GITEA_URL}/${repo}/actions/runs/${last.run_number})\n${await runLog(last, repo)}`;
+          const detail = last.status === 'failure' ? await runLog(last, repo) : undefined;
+          ci = [last.status, runUrl(last, GITEA_PUBLIC, repo), detail?.reason, detail?.log].filter(Boolean).join('\n');
           const d = await deployOf(last.head_sha).catch((e: Error) => ({ state: 'waiting', log: e.message }));
           ci += `\n\n--- выкатка: ${d.state} ---\n${(d.log ?? '').trim()}`;
         }
@@ -577,6 +664,8 @@ function platformServer(remote?: { key: string; forge: Forge }) {
     number: number;
     html_url: string;
     state: string;
+    body: string;
+    base: { ref: string };
     head: { ref: string; sha: string };
   }
 
@@ -584,7 +673,7 @@ function platformServer(remote?: { key: string; forge: Forge }) {
     'open_pull_request',
     {
       description:
-        remote ? 'Открыть PR для SHA выкаченного превью после просмотра человеком' :
+        remote ? 'Открыть PR для SHA выкаченного превью после просмотра человеком. Связать со стартовой задачей, которая закроется при слиянии в main.' :
         'Открыть PR в main после проверенного превью. main защищён: мержит только человек после одобрения и зелёного CI. ' +
         'Для тула head — ветка превью preview/<name> (сначала deploy_preview); для задачи на каркас — укажите branch, уже запушенную в Gitea',
       inputSchema: {
@@ -606,11 +695,20 @@ function platformServer(remote?: { key: string; forge: Forge }) {
         if (head === 'main') return fail('PR из main в main не бывает');
         // Тул — PR в main его собственного репозитория; ветка каркаса — PR в монорепозиторий платформы.
         const repo = name ? toolRepo(name) : REPO;
+        if (name && !remote) await requireTool(name);
+        const issue = name ? await firstIssueOf(repo) : undefined;
+        const firstIssue = issue ? issueRef(repo, issue) : undefined;
 
         const open = await gitea<PullRequest[]>('/pulls?state=open&limit=50', undefined, repo);
-        const existing = open.find((p) => p.head.ref === head);
+        const existing = open.find((p) => p.head.ref === head && p.base.ref === 'main');
         if (remote && existing && existing.head.sha !== sha) return fail('ветка превью обновилась');
-        if (existing) return ok({ status: 'уже открыт', pr: existing.html_url, next: 'ждите одобрения человеком; новые коммиты в ветку сбросят одобрение' });
+        if (existing) {
+          if (firstIssue) {
+            const body = withFirstIssueReference(existing.body ?? '', firstIssue.number);
+            if (body !== existing.body) await gitea(`/pulls/${existing.number}`, { method: 'PATCH', body: { body } }, repo);
+          }
+          return ok({ status: 'уже открыт', pr: existing.html_url, issue: firstIssue, next: 'ждите одобрения человеком; новые коммиты в ветку сбросят одобрение' });
+        }
 
         const preview = name ? origin(`${name}--preview.${DOMAIN}`) : null;
         const body = [
@@ -621,9 +719,13 @@ function platformServer(remote?: { key: string; forge: Forge }) {
           `Открыто агентом ${(await forgeAccess()).user} от имени ${(await forgeAccess()).owner} через mcp-sandbox.`,
           'Мерж — только после одобрения человеком и зелёного CI. Свой PR автор не одобряет.',
         ].join('\n');
-        const pr = await gitea<PullRequest>('/pulls', { method: 'POST', body: { head, base: 'main', title, body } }, repo);
+        const pr = await gitea<PullRequest>('/pulls', { method: 'POST', body: {
+          head, base: 'main', title, body: firstIssue ? withFirstIssueReference(body, firstIssue.number) : body,
+        } }, repo);
         if (remote && pr.head.sha !== sha) return fail(`Ветка обновилась при открытии PR ${pr.html_url}. Проверьте новое превью перед одобрением.`);
-        return ok({ status: 'открыт', pr: pr.html_url, preview, next: 'человек смотрит превью, одобряет и мержит PR в Gitea; после мержа деплоер выкатит прод' });
+        return ok({ status: 'открыт', pr: pr.html_url, preview, issue: firstIssue,
+          issue_notice: name && !firstIssue ? 'Вызовите recover_tool_issue и повторите open_pull_request до слияния, чтобы связать задачу с PR.' : undefined,
+          next: 'человек смотрит превью, одобряет и мержит PR в Gitea; после мержа деплоер выкатит прод' });
       }),
   );
 

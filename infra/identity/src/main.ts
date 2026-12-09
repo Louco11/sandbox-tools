@@ -18,7 +18,7 @@ import { randomUUID, createHash, randomBytes, createPublicKey } from 'node:crypt
 import { SignJWT, jwtVerify, exportJWK, exportPKCS8, importPKCS8, generateKeyPair, createRemoteJWKSet, type JWTPayload } from 'jose';
 import { bootstrap, groupsOf, waitForKeycloak } from './keycloak.ts';
 import { auditKey, checkKey, GRACE_HOURS, issueKey, listKeys, revokeAll, revokeKey, type KeyRow } from './keys.ts';
-import { createToolRepo, deleteToolRepo, dropForgeTokens, FORGE_TOKEN_HOURS, forgeToken, remoteScript, sweepForgeTokens, type ToolRepoFile } from './forge.ts';
+import { provisionToolRepo, deleteToolRepo, dropForgeTokens, FORGE_TOKEN_HOURS, forgeToken, remoteScript, sweepForgeTokens, type FirstTask, type ToolRepoFile } from './forge.ts';
 import { loadDirectory, ADMINS, APPROVERS, DEVELOPERS } from '@sandbox/manifest';
 
 const PORT = Number(process.env.PORT ?? 8080);
@@ -393,28 +393,38 @@ async function forgeRepoApi(req: http.IncomingMessage, res: http.ServerResponse)
   }
   try {
     const body = await readJson(req, 2_000_000);
-    const { name, title, description, files, preview_first } = body as { name?: string; title?: string; description?: string; files?: ToolRepoFile[]; preview_first?: boolean };
+    const { name, title, description, files, preview_first, recover_issue, task } = body as {
+      name?: string; title?: string; description?: string; files?: ToolRepoFile[]; preview_first?: boolean; recover_issue?: boolean; task?: FirstTask;
+    };
     if (!name || !/^[a-z][a-z0-9]*(-[a-z0-9]+)*$/.test(name) || name.length < 3 || name.length > 40) {
       return json(res, 400, { error: 'name: slug 3–40 символов, строчные буквы, цифры и дефисы' });
     }
-    if (!title || title.length < 3 || !description || description.length < 10) {
+    if (typeof title !== 'string' || title.length < 3 || typeof description !== 'string' || description.length < 10) {
       return json(res, 400, { error: 'title (от 3 символов) и description (от 10) обязательны' });
     }
-    if (!Array.isArray(files) || !files.length || files.length > 30) {
+    if (recover_issue !== true && (!Array.isArray(files) || !files.length || files.length > 30)) {
       return json(res, 400, { error: 'files: 1–30 файлов шаблона' });
     }
-    for (const f of files) {
+    for (const f of recover_issue === true ? [] : files!) {
       const okPath = typeof f.path === 'string' && /^[a-zA-Z0-9._/-]+$/.test(f.path) && !f.path.startsWith('/') && !f.path.split('/').includes('..');
       if (!okPath || f.path === '.env' || typeof f.content !== 'string') {
         return json(res, 400, { error: `недопустимый файл: ${String(f.path).slice(0, 100)}` });
       }
       if (Buffer.from(f.content, 'base64').length > 1_000_000) return json(res, 400, { error: `файл больше 1 МБ: ${f.path}` });
     }
-    if (!files.some((f) => f.path === 'tool.yaml')) return json(res, 400, { error: 'в файлах нет tool.yaml' });
+    if (recover_issue !== true && !files!.some((f) => f.path === 'tool.yaml')) return json(res, 400, { error: 'в файлах нет tool.yaml' });
+    const validList = (value: unknown) => Array.isArray(value) && value.length > 0 && value.length <= 30
+      && value.every((item) => typeof item === 'string' && item.trim() && item.length <= 1000);
+    if (task !== undefined && (!task || typeof task.goal !== 'string' || !task.goal.trim() || task.goal.length > 4000
+      || !validList(task.requirements) || !validList(task.acceptance_criteria))) {
+      return json(res, 400, { error: 'task: укажите goal, requirements и acceptance_criteria' });
+    }
 
-    const repo = await createToolRepo(key.owner, { name, title, description, files, previewFirst: preview_first === true });
-    await auditKey({ actor: key.owner, operation: 'forge.repo', allowed: true, reason: `создан ${repo.repo}, ключ ${key.prefix}` });
-    return json(res, 201, { ...repo, owner: key.owner });
+    const repo = await provisionToolRepo(key.owner, {
+      name, title, description, files: recover_issue === true ? undefined : files, previewFirst: preview_first === true, task,
+    });
+    await auditKey({ actor: key.owner, operation: 'forge.repo', allowed: true, reason: `${repo.repo}: ${repo.status}, ключ ${key.prefix}` });
+    return json(res, repo.existing || repo.status === 'partial_success' ? 200 : 201, { ...repo, owner: key.owner });
   } catch (e) {
     await auditKey({ actor: key.owner, operation: 'forge.repo', allowed: false, reason: (e as Error).message });
     return json(res, 502, { error: (e as Error).message });

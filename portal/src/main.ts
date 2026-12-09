@@ -11,21 +11,22 @@
  *   /inbox           уведомления человека (заглушка почтового ящика до мессенджера или почты компании);
  *   /me              кабинет: кто я, мои группы и тулы, личные ключи MCP;
  *   /admin           администратору песочницы: группы, люди, журнал.
- * Из действий — только владельцу тула: продление, отзыв инстанса и PR на удаление кода.
+ * Владельцу тула — продление, отзыв инстанса и PR на удаление кода; администратору — PR на создание/удаление источника.
  *   http://tools.localhost:18000 (в локальной сети — http://<SANDBOX_DOMAIN>:18000)
  *
  * Источники: гейтвей (тулы, реестр, аудит, состояние), Gitea (ветки, PR, CI), деплоер, /_meta тулов,
- * git рабочей копии (смонтирована read-only). Без npm-зависимостей. Вход — заглушка SSO, как в тулах.
+ * git рабочей копии (смонтирована read-only). Вход — личность от ForwardAuth после входа в IdP.
  */
 import http from 'node:http';
-import { DOMAIN, IDENTITY_HEADER, PORT, PUBLIC_PORT } from './config.ts';
+import { DOMAIN, IDENTITY_HEADER, PORT, PUBLIC_ORIGIN } from './config.ts';
 import {
-  activity, deployerHealth, events, deployOf, gatewayTools, inbox, metrics, notifierHealth, startsOf, localState, mainHead, mainTools, markRead, platform, recentDeploys, recentRuns,
+  activity, deployerHealth, events, deployOf, gatewayTools, inbox, metrics, notifierHealth, startsOf, localState, mainHead, mainTools, repositoryManifest, markRead, platform, recentDeploys, recentRuns,
   addMember, allowedTools, createGroup, deleteGroup, groups, groupsOf, issueMcpKey, journal, keysOf, myKeys, registry,
   decideAccessRequest, myAccessRequests, removeMember, repoState, requestAccess, revokeAllKeys, revokeMcpKey,
-  setToolAccess, toolAccess, toolMeta, toolRequests,
-  type AccessRequest, type Local, type ToolAccess, type ToolMeta,
+  setToolAccess, toolAccess, toolMeta, toolRequests, authorizeSourceAction, auditSourceAction,
+  type AccessRequest, type Local, type SourceOperation, type ToolAccess, type ToolMeta,
 } from './data.ts';
+import { createSourceFromTemplate, deleteSource, type SourceKind } from './source-admin.ts';
 import { extendInstance, deleteToolRepo, revokeInstance, type Person } from './actions.ts';
 import { render as renderDev } from './pages/dev.ts';
 import { renderCatalog } from './pages/catalog.ts';
@@ -137,12 +138,12 @@ const ACTIONS: Record<string, (actor: Person, form: URLSearchParams) => Promise<
 /** Кабинет: ключи берём от имени самого человека — пересылаем его куку входа в сервис личности. */
 async function mePage(req: http.IncomingMessage, url: URL, me: { actor: string; groups: string[] }, fresh: { key: string; name: string; replaced: string | null } | null): Promise<string> {
   const cookie = req.headers.cookie ?? '';
-  const [keys, gw, main] = await Promise.all([settle(myKeys(cookie)), settle(gatewayTools()), settle(mainTools())]);
+  const [keys, gw, main] = await Promise.all([settle(myKeys(cookie)), settle(gatewayTools()), settle(mainTools(true))]);
   return renderMe({
     actor: me.actor, groups: me.groups,
     keys: keys instanceof Error ? keys : keys.keys,
     graceHours: keys instanceof Error ? 24 : keys.grace_hours,
-    tools: ok(gw, []).filter((t) => !t.revoked_at), inMain: new Set(ok(main, new Map()).keys()),
+    tools: ok(gw, []).filter((t) => !t.revoked_at), manifests: ok(main, new Map()),
     fresh, notice: url.searchParams.get('ok'), problem: url.searchParams.get('error'),
   });
 }
@@ -207,7 +208,7 @@ async function page(url: URL, actor: string | null, me?: { actor: string; groups
     if (!TOOL.test(tool)) return null;
     const repo = `platform/${tool}`;
     const [gw, main, reg, repoStateOfTool, act, meta, head] = await Promise.all([
-      settle(gatewayTools()), settle(mainTools()), settle(registry()), settle(repoState(repo)), settle(activity(tool)),
+      settle(gatewayTools()), settle(repositoryManifest(repo, true)), settle(registry()), settle(repoState(repo)), settle(activity(tool)),
       toolMeta(tool), settle(mainHead(repo)),
     ]);
     // Последние события — тем же запросом, что и страница активности: на карточке их пять (П4).
@@ -215,8 +216,11 @@ async function page(url: URL, actor: string | null, me?: { actor: string; groups
     const all = ok(gw, []);
     const deploy = head instanceof Error ? null : await deployOf(head).catch(() => null);
     const row = all.find((t) => t.name === tool);
+    const previews = all.filter(t => t.name.startsWith(tool + '--') && !t.revoked_at);
+    const previewAccess = me ? await allowedTools(me.actor, me.groups, previews.map(t => t.name)).catch((): Record<string, boolean> => ({})) : {};
     const access = await toolAccess(tool).catch(() => null);
-    const mayManage = Boolean(me && row && (row.owners.includes(me.actor) || me.groups.includes(ADMINS_GROUP)));
+    const ownerTeam = [...(row?.owners ?? []), ...(previews[0]?.owners ?? [])];
+    const mayManage = Boolean(me && (ownerTeam.includes(me.actor) || me.groups.includes(ADMINS_GROUP)));
     const allowed = me && row ? (await allowedTools(me.actor, me.groups, [tool]).catch(() => ({} as Record<string, boolean>)))[tool] !== false : false;
     // Заявки: владельцу — ждущие решения, просителю — его собственная, чтобы не просить дважды.
     const requests: AccessRequest[] = mayManage ? await toolRequests(tool).catch(() => []) : [];
@@ -224,8 +228,8 @@ async function page(url: URL, actor: string | null, me?: { actor: string; groups
     const myRequest = mine.find((r) => r.tool === tool) ?? null;
     return renderTool({
       access, mayManage, allowed, requests, myRequest,
-      name: tool, t: all.find((t) => t.name === tool), m: ok(main, new Map()).get(tool), meta, registry: ok(reg, null),
-      previews: all.filter((t) => t.name.startsWith(`${tool}--`) && !t.revoked_at),
+      name: tool, t: row, m: ok(main, undefined), meta, registry: ok(reg, null),
+      previews: previews.filter(t => previewAccess[t.name] === true),
       branches: ok(repoStateOfTool, { branches: [], merged: [], pulls: [] }).branches,
       activity: act, last, deploy, actor, notice, problem, errors: errs(gw, main, reg, repoStateOfTool),
     });
@@ -247,8 +251,11 @@ async function page(url: URL, actor: string | null, me?: { actor: string; groups
   }
 
   if (path === '/sources' || path.startsWith('/sources/')) {
-    const [reg, gw] = await Promise.all([settle(registry()), settle(gatewayTools())]);
-    const common = { registry: ok(reg, null), gw: ok(gw, []), actor, errors: errs(reg, gw) };
+    const [reg, gw, main] = await Promise.all([settle(registry()), settle(gatewayTools()), settle(mainTools())]);
+    const common = {
+      registry: ok(reg, null), gw: ok(gw, []), main: ok(main, new Map()), actor, errors: errs(reg, gw, main),
+      admin: Boolean(me?.groups.includes(ADMINS_GROUP)), notice, problem,
+    };
     return path === '/sources' ? renderSources(common) : renderSource({ ...common, id: decodeURIComponent(path.slice('/sources/'.length)) });
   }
 
@@ -272,7 +279,7 @@ async function page(url: URL, actor: string | null, me?: { actor: string; groups
   }
 
   if (path === '/dev') {
-    const [gw, main, repo] = await Promise.all([settle(gatewayTools()), settle(mainTools()), settle(repoState())]);
+    const [gw, main, repo] = await Promise.all([settle(gatewayTools()), settle(mainTools(true)), settle(repoState())]);
     let local: Local | Error;
     try {
       local = localState();
@@ -293,8 +300,8 @@ http.createServer(async (req, res) => {
 
   // Вход и выход — в сервисе личности: сюда запрос доходит только после входа в IdP (ForwardAuth).
   if (url.pathname === '/login' || url.pathname === '/logout') {
-    const next = `http://${DOMAIN}:${PUBLIC_PORT}/`;
-    return redirect(res, `http://id.${DOMAIN}:${PUBLIC_PORT}${url.pathname}?next=${encodeURIComponent(next)}`);
+    const next = `${PUBLIC_ORIGIN(DOMAIN)}/`;
+    return redirect(res, `${PUBLIC_ORIGIN(`id.${DOMAIN}`)}${url.pathname}?next=${encodeURIComponent(next)}`);
   }
 
   // Доступ к тулу: правит владелец или администратор, заявку пишет любой вошедший. Проверяет гейтвей.
@@ -324,6 +331,33 @@ http.createServer(async (req, res) => {
       return redirect(res, withParam(back, 'ok', `Доступ обновлён: ${next.groups.join(', ') || 'только владелец'}${next.people.length ? `; люди: ${next.people.join(', ')}` : ''}`));
     } catch (e) {
       return redirect(res, withParam(back, 'error', (e as Error).message));
+    }
+  }
+
+  // Источники: администратор получает ветку и PR, а не прямую запись в main. Права проверяет гейтвей.
+  if (req.method === 'POST' && (url.pathname === '/sources/create' || url.pathname === '/sources/delete')) {
+    const me = identityOf(req);
+    const identity = req.headers[IDENTITY_HEADER] as string | undefined;
+    if (!me || !identity) return redirect(res, '/login');
+    const form = await formBody(req);
+    const creating = url.pathname === '/sources/create';
+    const operation: SourceOperation = creating ? 'source.create' : 'source.delete';
+    const source = creating ? `${(form.get('name') ?? '').trim()}-readonly` : (form.get('source') ?? '').trim();
+    try {
+      const { actor } = await authorizeSourceAction(identity, operation, source);
+      const pr = creating
+        ? await createSourceFromTemplate({
+          name: (form.get('name') ?? '').trim(), title: (form.get('title') ?? '').trim(),
+          owner: (form.get('owner') ?? '').trim(), kind: (form.get('kind') ?? '') as SourceKind,
+        }, actor)
+        : await deleteSource(source, actor);
+      await auditSourceAction(identity, operation, source, `PR #${pr.number}: ${pr.url}`).catch((e: Error) => {
+        throw new Error(`PR #${pr.number} создан: ${pr.url}; но запись аудита не удалась: ${e.message}`);
+      });
+      console.log(JSON.stringify({ type: 'action', action: operation, actor, target: source, pr: pr.number, url: pr.url }));
+      return redirect(res, pr.url);
+    } catch (e) {
+      return redirect(res, withParam('/sources', 'error', (e as Error).message));
     }
   }
 

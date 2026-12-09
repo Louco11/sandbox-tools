@@ -5,7 +5,7 @@
  * MCP-сервер `sandbox` даёт агенту ровно те действия, которые песочница разрешает (реестр, скелет, проверка,
  * превью, PR) — и ничего сверх. Страница открыта всем вошедшим: тул может понадобиться кому угодно.
  */
-import { DOMAIN } from '../config.ts';
+import { BUILD_MCP_URL, TOOL_URL } from '../config.ts';
 import { esc, layout } from '../html.ts';
 
 const code = (text: string) => `<pre class="pt-code">${esc(text)}</pre>`;
@@ -20,9 +20,6 @@ const TOOLS: [string, string][] = [
 ];
 
 export function renderNewTool(p: { actor: string | null; tools: number }): string {
-  const suffix = process.env.SANDBOX_PORT_SUFFIX ?? ":18000";
-  const endpoint = `${process.env.SANDBOX_SCHEME ?? "http"}://${DOMAIN}${suffix}/build/mcp`;
-
   const how = `<div class="sx-card pt-tool"><div class="pt-head"><h2>Как это работает</h2></div>
     <ol class="pt-steps">
       <li><b>Вы ставите задачу своему агенту.</b> Словами: что за процесс, какие данные нужны, кто будет пользоваться.</li>
@@ -38,7 +35,7 @@ export function renderNewTool(p: { actor: string | null; tools: number }): strin
     <div class="pt-sec">В <a href="/me">личном кабинете</a> выпустите личный ключ MCP. Для создания тулов нужна группа
       <code>sandbox-developers</code>.</div>
     <div class="pt-sec">Добавьте в настройках агента сервер <code>sandbox</code> с транспортом Streamable HTTP.</div>
-    ${code(endpoint)}
+    ${code(BUILD_MCP_URL)}
     <div class="pt-sec">Укажите в настройках авторизации заголовок <code>Authorization: Bearer &lt;личный ключ MCP&gt;</code>.
       Ключ хранится в настройках подключения агента. Для работы достаточно клиента с поддержкой HTTP и Bearer-авторизации.</div></div>`;
 
@@ -58,7 +55,7 @@ export function renderNewTool(p: { actor: string | null; tools: number }): strin
 Отправь исходники через submit_revision. Когда get_revision_status покажет готовое превью, дай мне ссылку.`)}
     <div class="sx-muted">Дальше вы открываете превью, говорите, что поправить, и, когда всё нравится, агент
       делает <code>open_pull_request</code>. Одобряете и мержите PR вы — после мержа тул появляется на
-      <a href="/">главной</a> и живёт на <code>&lt;тул&gt;.${esc(DOMAIN)}${esc(suffix)}</code>.</div></div>`;
+      <a href="/">главной</a> и живёт на <code>${esc(TOOL_URL('<тул>'))}</code>.</div></div>`;
 
   const limits = `<div class="sx-card pt-tool"><div class="pt-head"><h2>Рамки, о которые агент споткнётся</h2>
       <span class="sx-muted">их проверяет машина, а не договорённость</span></div>

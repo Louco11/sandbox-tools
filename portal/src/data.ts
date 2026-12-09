@@ -1,10 +1,10 @@
 /**
  * Данные главной. Гейтвей (тулы, сроки, активность из аудита, здоровье платформы, реестр) — по токену роли portal;
- * Gitea (ветки, PR, CI) — учёткой агента, только чтение; тул (его описание) — GET /_meta по сети тулов;
- * git рабочей копии — смонтирована read-only. Прав на данные источников у главной нет.
+ * Gitea (ветки, PR, CI) — учёткой агента; административные изменения источников — только новой веткой и PR.
+ * Тул (его описание) — GET /_meta по сети тулов; git рабочей копии — смонтирована read-only. Прав на данные источников нет.
  */
 import { spawnSync } from 'node:child_process';
-import { DOMAIN, GATEWAY_URL, GITEA_AUTH, GITEA_URL, IDENTITY_URL, NOTIFIER_URL, NOTIFY_TOKEN, PORTAL_TOKEN, PUBLIC_PORT, REPO, WORKTREE } from './config.ts';
+import { DOMAIN, GATEWAY_URL, GITEA_AUTH, GITEA_URL, IDENTITY_URL, NOTIFIER_URL, NOTIFY_TOKEN, PORTAL_TOKEN, PUBLIC_ORIGIN, REPO, WORKTREE } from './config.ts';
 
 
 export interface GatewayTool {
@@ -28,7 +28,38 @@ export interface Pull {
   user: { login: string }; head: { ref: string; sha: string };
 }
 export interface Review { user: { login: string }; state: string; stale?: boolean; dismissed?: boolean }
-export interface Manifest { owner: string; ttl_days: number; sources: string[]; writes: string[]; started_at: string | null }
+export interface Manifest { draft?: boolean; owner: string; ttl_days: number; sources: string[]; writes: string[]; started_at: string | null }
+
+export interface SourceToolUsage {
+  name: string;
+  inMain: boolean;
+  prod: boolean;
+  previews: string[];
+}
+
+/** Где объявлен источник: в main, в живом проде и в превью. Один инструмент показывается один раз. */
+export function sourceTools(source: string, gw: GatewayTool[], main: Map<string, Manifest>): SourceToolUsage[] {
+  const out = new Map<string, SourceToolUsage>();
+  const entry = (name: string) => {
+    let value = out.get(name);
+    if (!value) {
+      value = { name, inMain: false, prod: false, previews: [] };
+      out.set(name, value);
+    }
+    return value;
+  };
+  for (const [name, manifest] of main) {
+    if (manifest.sources.includes(source)) entry(name).inMain = true;
+  }
+  for (const tool of gw) {
+    if (tool.revoked_at || !tool.sources.includes(source)) continue;
+    const name = tool.name.includes('--') ? tool.name.split('--')[0]! : tool.name;
+    const value = entry(name);
+    if (tool.name.includes('--')) value.previews.push(tool.name);
+    else value.prod = true;
+  }
+  return [...out.values()].map((u) => ({ ...u, previews: u.previews.sort() })).sort((a, b) => a.name.localeCompare(b.name));
+}
 
 export async function gitea<T>(path: string, init?: { method: string; body: unknown }, repo = REPO): Promise<T> {
   const res = await fetch(`${GITEA_URL}/api/v1/repos/${repo}${path}`, {
@@ -56,17 +87,28 @@ export async function gatewayTools(): Promise<GatewayTool[]> {
 }
 
 /** Тулы — репозитории `platform/<slug>` с topic `sandbox-tool`, манифест в корне. Разбор YAML минимальный. */
-export async function mainTools(): Promise<Map<string, Manifest>> {
-  const found = await giteaGlobal<{ data: { full_name: string }[] }>('/repos/search?topic=sandbox-tool&limit=100');
+export async function repositoryManifest(repo: string, drafts = false): Promise<Manifest | undefined> {
+  const name = repo.split('/')[1]!;
+  const candidates = ['/contents/tool.yaml?ref=main'];
+  if (drafts) candidates.push('/contents/tool.yaml?ref=' + encodeURIComponent('preview/' + name), '/contents/tool.yaml.example?ref=main');
+  for (const [index, path] of candidates.entries()) {
+    const file = await gitea<{ content: string }>(path, undefined, repo).catch(() => null);
+    if (file) return { ...parseManifest(Buffer.from(file.content, 'base64').toString('utf8')), draft: index > 0 };
+  }
+}
+
+export async function mainTools(includeDrafts = false): Promise<Map<string, Manifest>> {
   const out = new Map<string, Manifest>();
-  await Promise.all(
-    found.data.map(async (r) => {
-      const name = r.full_name.split('/')[1]!;
-      const f = await gitea<{ content: string }>('/contents/tool.yaml?ref=main', undefined, r.full_name).catch(() => null);
-      if (f) out.set(name, parseManifest(Buffer.from(f.content, 'base64').toString('utf8')));
-    }),
-  );
-  return out;
+  for (let page = 1; ; page++) {
+    const found = await giteaGlobal<{ data: { full_name: string; topics: string[] }[] }>(
+      '/repos/search?q=sandbox-tool&topic=true&limit=50&page=' + page);
+    const repos = found.data.filter(r => r.full_name.startsWith('platform/') && r.topics.includes('sandbox-tool'));
+    await Promise.all(repos.map(async r => {
+      const manifest = await repositoryManifest(r.full_name, includeDrafts);
+      if (manifest) out.set(r.full_name.split('/')[1]!, manifest);
+    }));
+    if (found.data.length < 50) return out;
+  }
 }
 
 export function parseManifest(text: string): Manifest {
@@ -375,15 +417,23 @@ export const groups = () => gatewayGet<{ groups: Group[] }>('/v1/admin/groups').
 export const groupsOf = (login: string) => gatewayGet<{ groups: string[] }>(`/v1/admin/groups/of/${encodeURIComponent(login)}`).then((r) => r.groups);
 export const journal = () => gatewayGet<{ journal: JournalRow[] }>('/v1/admin/groups-journal').then((r) => r.journal);
 
-/** Изменения групп идут в гейтвей от имени человека: он же проверяет, что тот администратор песочницы. */
-async function asAdmin(identity: string, path: string, method: string, body?: unknown): Promise<void> {
+/** Изменения администратора идут в гейтвей от имени человека: он же проверяет права. */
+async function asAdmin<T = void>(identity: string, path: string, method: string, body?: unknown): Promise<T> {
   const res = await fetch(`${GATEWAY_URL}${path}`, {
     method,
     headers: { Authorization: `Bearer ${PORTAL_TOKEN}`, 'X-Sandbox-Identity': identity, 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  if (!res.ok) throw new Error(((await res.json().catch(() => ({}))) as { message?: string }).message ?? `гейтвей: ${res.status}`);
+  const data = (await res.json().catch(() => ({}))) as T & { message?: string };
+  if (!res.ok) throw new Error(data.message ?? `гейтвей: ${res.status}`);
+  return data;
 }
+
+export type SourceOperation = 'source.create' | 'source.delete';
+export const authorizeSourceAction = (identity: string, operation: SourceOperation, source: string) =>
+  asAdmin<{ actor: string }>(identity, '/v1/admin/sources/authorize', 'POST', { operation, source });
+export const auditSourceAction = (identity: string, operation: SourceOperation, source: string, detail: string) =>
+  asAdmin(identity, '/v1/admin/sources/audit', 'POST', { operation, source, detail });
 
 export const createGroup = (identity: string, name: string, title: string) => asAdmin(identity, '/v1/admin/groups', 'POST', { name, title });
 export const deleteGroup = (identity: string, name: string) => asAdmin(identity, `/v1/admin/groups/${encodeURIComponent(name)}`, 'DELETE');
@@ -424,7 +474,7 @@ export async function decideAccessRequest(identity: string, tool: string, id: nu
       text: decision === 'granted'
         ? 'Откройте тул — он уже доступен. Если подключаете агентом, перезапускать ничего не нужно.'
         : 'Решение принял владелец тула. Если доступ всё-таки нужен, напишите ему напрямую.',
-      link: `http://${DOMAIN}:${PUBLIC_PORT}/tools/${encodeURIComponent(tool)}`,
+      link: `${PUBLIC_ORIGIN(DOMAIN)}/tools/${encodeURIComponent(tool)}`,
     }),
   }).catch(() => undefined);
   return decision === 'granted' ? `${data.login} получил доступ к ${tool}` : `Заявка ${data.login} отклонена`;
@@ -471,7 +521,7 @@ export async function requestAccess(identity: string, tool: string, note: string
       to: [data.owner], event: 'access.request', key: `access:${tool}:${data.actor}:${new Date().toISOString().slice(0, 10)}`,
       subject: `${data.actor} просит доступ к тулу ${tool}`,
       text: `${note || 'Без пояснения.'}\nОткрыть доступ — на странице тула, блок «Доступ»: добавьте его группу или его самого.`,
-      link: `http://${DOMAIN}:${PUBLIC_PORT}/tools/${encodeURIComponent(tool)}`,
+      link: `${PUBLIC_ORIGIN(DOMAIN)}/tools/${encodeURIComponent(tool)}`,
     }),
   });
   return sent.ok ? `Заявка отправлена владельцу (${data.owner})` : `Заявка записана в аудит, но уведомление не ушло — скажите владельцу (${data.owner}) сами`;

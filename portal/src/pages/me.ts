@@ -3,8 +3,8 @@
  * Ключ принадлежит человеку, а не тулу: одним ключом подключаются все доступные ему тулы, права проверяются
  * на каждом вызове. Сам ключ показывается ровно один раз — сразу после выпуска, вместе с готовыми конфигами.
  */
-import { DOMAIN, PUBLIC_PORT, TOOL_URL } from '../config.ts';
-import type { GatewayTool, McpKey } from '../data.ts';
+import { BUILD_MCP_URL } from '../config.ts';
+import type { GatewayTool, Manifest, McpKey } from '../data.ts';
 import { ago, badge, esc, layout } from '../html.ts';
 
 const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString('ru-RU', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '—');
@@ -29,24 +29,32 @@ function keyRow(k: McpKey, actor: string): string {
 }
 
 /** Конфиги подключения с уже вставленным ключом — их видно один раз, вместе с самим ключом. */
-function configs(key: string, tool: string): string {
-  const url = `${TOOL_URL(tool)}/mcp`;
-  const server = `sandbox-${tool}`;
+function configs(key: string): string {
+  const url = BUILD_MCP_URL;
+  const server = 'sandbox';
+  const codex = `[mcp_servers.${server}]\nurl = ${JSON.stringify(url)}\nbearer_token_env_var = "SANDBOX_MCP_KEY"`;
   const cursor = JSON.stringify({ mcpServers: { [server]: { url, headers: { Authorization: `Bearer ${key}` } } } }, null, 2);
-  return `<div class="pt-sec"><b>Claude Code</b><pre class="pt-code">claude mcp add --transport http ${esc(server)} ${esc(url)} --header "Authorization: Bearer ${esc(key)}"</pre></div>
+  return `<div class="pt-sec"><h3>MCP для создания тулов</h3>
+      <div>Транспорт Streamable HTTP. Для создания тулов нужна группа <code>sandbox-developers</code>.</div>
+      <pre class="pt-code">${esc(url)}</pre></div>
+    <div class="pt-sec"><b>Codex — ~/.codex/config.toml</b><pre class="pt-code">${esc(codex)}</pre>
+      <div class="sx-muted">Перед запуском Codex задайте <code>SANDBOX_MCP_KEY</code> в его окружении. Значение — ключ из блока выше, без префикса <code>Bearer</code>.</div></div>
+    <div class="pt-sec"><b>Claude Code</b><pre class="pt-code">claude mcp add --transport http ${esc(server)} ${esc(url)} --header "Authorization: Bearer ${esc(key)}"</pre></div>
     <div class="pt-sec"><b>Cursor — .cursor/mcp.json</b><pre class="pt-code">${esc(cursor)}</pre></div>
     <div class="pt-sec"><b>Claude Desktop — через мост</b><pre class="pt-code">${esc(JSON.stringify({ mcpServers: { [server]: { command: 'node', args: ['<путь к репозиторию>/infra/mcp-bridge.ts', url], env: { SANDBOX_MCP_KEY: key } } } }, null, 2))}</pre></div>
-    <div class="sx-muted">Тем, кто ходит мостом, ключ в конфиге не нужен — он берётся из Keychain. Адрес другого тула — такой же, с его именем: <code>http://&lt;тул&gt;.${esc(DOMAIN)}:${esc(PUBLIC_PORT)}/mcp</code>. Ключ один на все доступные вам тулы.</div>`;
+    <div class="sx-muted">Для работы с уже развёрнутым тулом возьмите его настройки MCP на странице тула. Личный ключ подходит для всех тулов, к которым у вас есть доступ.</div>`;
 }
 
 export function renderMe(p: {
   actor: string; groups: string[]; keys: McpKey[] | Error; graceHours: number;
-  tools: GatewayTool[]; inMain: Set<string>; fresh: { key: string; name: string; replaced: string | null } | null;
+  tools: GatewayTool[]; manifests: Map<string, Manifest>; fresh: { key: string; name: string; replaced: string | null } | null;
   notice: string | null; problem: string | null;
 }): string {
   const keys = p.keys instanceof Error ? [] : p.keys;
-  const mine = p.tools.filter((t) => t.owners.includes(p.actor) && !t.name.includes('--') && p.inMain.has(t.name));
-  const anyTool = p.tools.find((t) => !t.name.includes('--'))?.name ?? 'manager-board';
+  const mine = new Set(p.tools.filter(t => t.owners.includes(p.actor)).map(t => t.name.split('--')[0]!));
+  for (const [name, manifest] of p.manifests) {
+    if (manifest.owner === p.actor || p.groups.includes(manifest.owner)) mine.add(name);
+  }
 
   // Ключ мог отозвать администратор — человек должен узнать об этом, а не гадать, почему агент замолчал.
   const byAdmin = keys.filter((k) => k.revoked_at && k.revoked_by && k.revoked_by !== p.actor && Date.now() - new Date(k.revoked_at).getTime() < 7 * 86_400_000);
@@ -58,7 +66,7 @@ export function renderMe(p: {
   const who = `<div class="sx-card pt-tool"><div class="pt-head"><h2>Это вы</h2><a class="sx-btn" href="/logout">Выйти</a></div>
     <div class="pt-kv"><span>логин</span><span><code>${esc(p.actor)}</code></span>
       <span>группы</span><span>${p.groups.length ? p.groups.map((g) => badge('info', g)).join('') : '<span class="sx-muted">только вы сами</span>'}</span>
-      <span>ваши тулы</span><span>${mine.length ? mine.map((t) => `<a href="/tools/${esc(t.name)}">${esc(t.name)}</a>`).join(', ') : '<span class="sx-muted">нет — вы ничей владелец</span>'}</span>
+      <span>ваши тулы</span><span>${mine.size ? [...mine].sort().map(name => `<a href="/tools/${esc(name)}">${esc(name)}</a>`).join(', ') : '<span class="sx-muted">нет — вы ничей владелец</span>'}</span>
     </div></div>`;
 
   const freshBlock = p.fresh
@@ -66,7 +74,7 @@ export function renderMe(p: {
         <pre class="pt-code">${esc(p.fresh.key)}</pre>
         <div class="sx-muted">Больше он нигде не хранится: в базе только префикс и хэш. Потеряли — перевыпустите.
           ${p.fresh.replaced ? `Прежний ключ <code>${esc(p.fresh.replaced)}</code> доживает ${p.graceHours} ч, чтобы подключения не оборвались.` : ''}</div>
-        ${configs(p.fresh.key, anyTool)}</div>`
+        ${configs(p.fresh.key)}</div>`
     : '';
 
   const list = `<div class="sx-card pt-tool"><div class="pt-head"><h2>Ключи MCP</h2><span class="sx-muted">ключ у человека, а не у тула: права перечитываются на каждом вызове</span></div>

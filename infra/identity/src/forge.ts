@@ -10,6 +10,7 @@
  * это защита ветки, а не доверие.
  */
 import { service } from './db.ts';
+import { findFirstIssue, FIRST_ISSUE_MARKER, type FirstIssueDetails } from '../../tool-issue.ts';
 
 const GITEA_URL = process.env.GITEA_URL ?? 'http://gitea:3000';
 const REPO = process.env.GITEA_REPO ?? 'platform/internal-tools';
@@ -100,7 +101,7 @@ export async function forgeToken(owner: string): Promise<ForgeToken> {
   const bot = await ensureBot(owner);
   await dropTokens(owner, bot, 'перевыпуск');
 
-  const name = `${TOKEN_PREFIX}-${Date.now()}`;
+  const name = `${TOKEN_PREFIX}-${crypto.randomUUID()}`;
   const created = await gitea<{ id: number; sha1: string }>(`/users/${encodeURIComponent(bot)}/tokens`, {
     method: 'POST',
     // read:user — чтобы деплоер мог проверить, что это действительно учётная запись Gitea, а не чужой токен.
@@ -151,22 +152,93 @@ export interface ToolRepo {
   clone_url: string;
 }
 
+export interface FirstTask {
+  goal: string;
+  requirements: string[];
+  acceptance_criteria: string[];
+}
+
+// Every entry point (HTTP, stdio and recovery) uses the same lock in the identity database.
+async function withToolRepoLock<T>(name: string, operation: () => Promise<T>): Promise<T> {
+  const client = await service.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))', ['sandbox-tool-repo', name]);
+    return await operation();
+  } finally {
+    try { await client.query('ROLLBACK'); } finally { client.release(); }
+  }
+}
+
+async function ensureFirstIssue(repo: string, title: string, task: FirstTask) {
+  const search = () => findFirstIssue((path) => gitea<FirstIssueDetails[]>(`/repos/${repo}${path}`));
+  const existing = await search();
+  if (existing) return { number: existing.number, url: `${GITEA_PUBLIC}/${repo}/issues/${existing.number}` };
+  const body = [FIRST_ISSUE_MARKER, '## Цель', task.goal, '## Требования', task.requirements.map((item) => `- ${item}`).join('\n'),
+    '## Критерии приёмки', task.acceptance_criteria.map((item) => `- [ ] ${item}`).join('\n')].join('\n\n');
+  // The POST may have committed even if the response was lost. Resolve it by marker before releasing the lock.
+  const issue = await gitea<FirstIssueDetails>(`/repos/${repo}/issues`, { method: 'POST', body: { title: `Первая версия: ${title}`.slice(0, 250), body } })
+    .catch(async (error: unknown) => {
+      const recovered = await search().catch(() => undefined);
+      if (!recovered) throw error;
+      return recovered;
+    });
+  if (!issue?.number) throw new Error('Gitea не вернула номер задачи');
+  return { number: issue.number, url: `${GITEA_PUBLIC}/${repo}/issues/${issue.number}` };
+}
+
+export async function provisionToolRepo(owner: string, input: {
+  name: string; title: string; description: string; files?: ToolRepoFile[]; previewFirst?: boolean; task?: FirstTask;
+}) {
+  return withToolRepoLock(input.name, async () => {
+    const repo = `platform/${input.name}`;
+    const found = await gitea<{ name: string }>(`/repos/${repo}`);
+    if (found) {
+      const bot = encodeURIComponent(botOf(owner));
+      const [access, topics] = await Promise.all([
+        gitea<{ permission: string }>(`/repos/${repo}/collaborators/${bot}/permission`),
+        gitea<{ topics: string[] }>(`/repos/${repo}/topics`),
+      ]);
+      if (!['write', 'admin', 'owner'].includes(access?.permission ?? '') || !topics?.topics.includes('sandbox-tool')) {
+        throw new Error('нужен доступ на запись в репозиторий тула');
+      }
+    } else {
+      if (!input.files) throw new Error('репозиторий тула не найден; сначала вызовите scaffold_tool');
+      await createToolRepo(owner, { ...input, files: input.files });
+    }
+    const result = { repo, html_url: `${GITEA_PUBLIC}/${repo}`, clone_url: `${GITEA_PUBLIC}/${repo}.git`, existing: !!found };
+    try {
+      const branch = await gitea<{ commit: { id: string } }>(`/repos/${repo}/branches/main`);
+      if (!branch?.commit.id) throw new Error('Gitea не вернула SHA main');
+      const task = input.task ?? {
+        goal: input.description,
+        requirements: [`Реализовать первую версию «${input.title}».`],
+        acceptance_criteria: ['Первая версия выполняет описанную задачу, проходит CI и доступна для проверки на превью.'],
+      };
+      const issue = await ensureFirstIssue(repo, input.title, task);
+      return { ...result, status: 'ok' as const, base_sha: branch.commit.id, issue };
+    } catch (e) {
+      return { ...result, status: 'partial_success' as const, issue: null, issue_error: (e as Error).message,
+        retry: 'Повторите scaffold_tool с тем же name или вызовите recover_tool_issue для существующего репозитория.' };
+    }
+  });
+}
+
 /**
  * Репозиторий нового тула `platform/<slug>`: шаблон первым коммитом, topic `sandbox-tool`
  * (по нему деплоер и главная находят тулы), защита main как у монорепо платформы.
  * Создаётся только сервисом личности: админская учётка Gitea остаётся на сервере,
  * агент получает готовый репозиторий и пишет туда ветки своим ботом.
  */
-export async function createToolRepo(owner: string, input: { name: string; title: string; description: string; files: ToolRepoFile[]; previewFirst?: boolean }): Promise<ToolRepo> {
+async function createToolRepo(owner: string, input: { name: string; title: string; description: string; files: ToolRepoFile[]; previewFirst?: boolean }): Promise<ToolRepo> {
   const bot = await ensureBot(owner);
   const repo = `platform/${input.name}`;
-  if (await gitea(`/repos/${repo}`)) throw new Error(`репозиторий ${repo} уже существует`);
-
   await gitea('/orgs/platform/repos', {
     method: 'POST',
     body: { name: input.name, description: input.title, private: true, default_branch: 'main' },
   });
   try {
+    await gitea(`/repos/${repo}`, { method: 'PATCH', body: { has_issues: true } });
     await gitea(`/repos/${repo}/contents`, {
       method: 'POST',
       body: {

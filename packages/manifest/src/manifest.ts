@@ -118,7 +118,7 @@ export function validateManifest(input: unknown, registry: Registry): ManifestRe
     if (!approvedSources.includes(s)) {
       errors.push({
         path: `sources[${i}]`,
-        message: `источник «${s}» не одобрен. Одобренные: ${approvedSources.join(', ')}. Новый источник добавляется в registry/sources.yaml решением ИБ и владельца данных, не правкой манифеста`,
+        message: `источник «${s}» не одобрен. Одобренные: ${approvedSources.join(', ')}. Администратор может создать его по шаблону на странице «Источники»; решение попадёт в registry/sources.yaml через PR`,
       });
     }
   });

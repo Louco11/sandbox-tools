@@ -99,8 +99,9 @@ demo-connector: stand ## Демо коннектора: второй источ�
 agents: ## Конфиги MCP для Claude Code, Cursor, OpenCode из списка тулов
 	node --disable-warning=ExperimentalWarning infra/agents/sync.ts
 
-check: ## Контракт допуска и типы — то же, что в CI
+check: ## Контракт допуска, тесты и типы — то же, что в CI
 	node packages/manifest/src/cli.ts
+	npm run test:platform
 	npm run typecheck
 
 deploy: stand ## Выкатить тул вручную из его репозитория (обычно это делает деплоер): make deploy TOOL=manager-board

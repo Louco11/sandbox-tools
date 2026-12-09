@@ -102,6 +102,7 @@ async function deploy(tool: string, branch?: string): Promise<void> {
   sh('docker', [
     'build', '-q', '-f', DOCKERFILE,
     '--build-arg', `NPM_REGISTRY=${NPM_REGISTRY}`,
+    ...(existsSync('/framework-packages/current') ? ['--build-context', 'framework=/framework-packages/current', '--build-arg', 'FRAMEWORK_PACKAGES=1'] : []),
     // Хостовая сеть: gitea:3000 резолвится из /etc/hosts хоста, npmjs — штатно.
     '--network', 'host',
     '-t', image, '.',

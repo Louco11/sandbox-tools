@@ -1,19 +1,22 @@
 # Единый образ для любого тула. Тул не пишет свой Dockerfile.
 # Контекст сборки — корень репозитория тула (tool.yaml, src/, ui/ в корне).
 # Каркас — npm-пакеты @sandbox/* из registry Gitea стенда, версии фиксирует package-lock.json тула.
+FROM scratch AS framework
 FROM node:22-bookworm-slim
 WORKDIR /app
 ENV NODE_OPTIONS=--disable-warning=ExperimentalWarning
 
 # В деплоере сборка идёт в сети ci (BUILD_NETWORK), gitea:3000 доступен; на машине разработчика
-# deploy.ts подставляет host.docker.internal:13000. Чтение пакетов публичное, секретов не нужно.
+# сборка в деплоере использует проверенные архивы из отдельного контекста BuildKit.
 # package-lock не коммитим (URL тарболов в нём — хост автора): установка по package.json.
 ARG NPM_REGISTRY=http://gitea:3000/api/packages/platform/npm
 RUN echo "@sandbox:registry=${NPM_REGISTRY}" > .npmrc
 
+ARG FRAMEWORK_PACKAGES
 COPY package.json ./
 RUN --mount=type=cache,target=/root/.npm,id=sandbox-npm \
-    npm install --no-audit --no-fund
+    --mount=from=framework,target=/framework-packages \
+    if [ "$FRAMEWORK_PACKAGES" = 1 ]; then npm install --no-save --no-audit --no-fund /framework-packages/*.tgz; else npm install --no-audit --no-fund; fi
 
 COPY tool.yaml tsconfig.json ./
 COPY src src

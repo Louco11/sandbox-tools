@@ -66,11 +66,11 @@ export async function removeMember(group: string, login: string): Promise<boolea
   return Boolean(rowCount);
 }
 
-/** Журнал изменений групп и ключей — из общего аудита: кто что менял и почему. */
+/** Журнал изменений групп, ключей и источников — из общего аудита: кто что менял и почему. */
 export async function groupJournal(limit = 40) {
   const { rows } = await service.query<{ at: Date; actor: string; operation: string; allowed: boolean; reason: string | null }>(
     `SELECT at, actor, operation, allowed, reason FROM audit.calls
-      WHERE operation LIKE 'group.%' OR operation LIKE 'key.%' ORDER BY id DESC LIMIT $1`,
+      WHERE operation LIKE 'group.%' OR operation LIKE 'key.%' OR operation LIKE 'source.%' ORDER BY id DESC LIMIT $1`,
     [Math.min(200, limit)],
   );
   return rows;

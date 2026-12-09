@@ -12,6 +12,8 @@ on:
 jobs:
   pipeline:
     runs-on: ubuntu-latest
+    container:
+      image: sandbox-tool-ci:latest
     steps:
       # Без actions/checkout: CI не зависит от github.com, всё берётся из самой Gitea.
       - name: Checkout
@@ -25,14 +27,9 @@ jobs:
             "+refs/heads/main:refs/remotes/origin/main" "+$GITHUB_REF:refs/remotes/origin/current"
           git checkout -q "$GITHUB_SHA"
 
-      # Реестр npm-пакетов каркаса — Gitea стенда; чтение публичное, секретов не нужно.
-      # package-lock не коммитим: URL тарболов в нём зависят от хоста автора (localhost), а Gitea отдаёт
-      # tarball-URL из ROOT_URL — с чужим локом npm ci падает. Установка — npm install по package.json.
-      - name: npm-registry каркаса
-        run: echo "@sandbox:registry=http://gitea:3000/api/packages/platform/npm" > .npmrc
-
+      # Проверенные пакеты входят в образ джобы. Учётные данные реестра остаются у деплоера.
       - name: Зависимости
-        run: npm install --no-audit --no-fund
+        run: npm install --no-save --no-audit --no-fund /framework-packages/current/*.tgz
 
       - name: Контракт допуска (tool.yaml против реестра)
         run: node node_modules/@sandbox/manifest/dist/cli.js

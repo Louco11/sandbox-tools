@@ -8,6 +8,7 @@ RUN npm ci --omit=dev --workspace @sandbox/mcp-sandbox --include-workspace-root
 COPY packages/manifest packages/manifest
 COPY infra/agents/sync.ts infra/agents/sync.ts
 COPY infra/mcp-key.ts infra/mcp-key.ts
+COPY infra/tool-issue.ts infra/ci-diagnostics.ts infra/
 COPY registry/sources.yaml registry/sources.yaml
 COPY templates/new-tool templates/new-tool
 COPY mcp-sandbox/src mcp-sandbox/src

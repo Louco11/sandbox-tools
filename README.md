@@ -107,6 +107,7 @@ the Gitea admin account lives in `.env`. Do not point this at real data as is â€
 
 [Apache-2.0](LICENSE) Â· [NOTICE](NOTICE)
 
+
 ### Public export
 
 `make public` builds a separate tree in `dist/public`. The exported source registry and staff directory
