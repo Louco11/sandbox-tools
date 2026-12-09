@@ -414,6 +414,8 @@ export interface Group { name: string; title: string; created_at: string; create
 export interface JournalRow { at: string; actor: string; operation: string; allowed: boolean; reason: string | null }
 
 export const groups = () => gatewayGet<{ groups: Group[] }>('/v1/admin/groups').then((r) => r.groups);
+export interface AccessGroup { name: string; title: string }
+export const availableGroups = () => gatewayGet<{ groups: AccessGroup[] }>('/v1/admin/groups/available').then((r) => r.groups);
 export const groupsOf = (login: string) => gatewayGet<{ groups: string[] }>(`/v1/admin/groups/of/${encodeURIComponent(login)}`).then((r) => r.groups);
 export const journal = () => gatewayGet<{ journal: JournalRow[] }>('/v1/admin/groups-journal').then((r) => r.journal);
 

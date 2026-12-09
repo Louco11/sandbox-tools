@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { FIRST_ISSUE_MARKER, mergedFirstIssuePull, withFirstIssueReference, withRevisionProgress } from '../../infra/tool-issue.ts';
+import { FIRST_ISSUE_MARKER, mergedFirstIssuePull, mergedPullBranch, withFirstIssueReference, withRevisionProgress } from '../../infra/tool-issue.ts';
 
 process.env.GITEA_ADMIN_USER = 'test-admin';
 process.env.GITEA_ADMIN_PASSWORD = 'test-password';
@@ -131,4 +131,22 @@ test('links the pull once and closes only for an accepted merge into main of the
   assert.equal(mergedFirstIssuePull({ ...pull, merged: true }, 'platform/other', 4), false);
   assert.equal(mergedFirstIssuePull({ ...pull, merged: true }, repo, 99), false);
   assert.equal(mergedFirstIssuePull({ ...pull, merged: true }, repo, 4), true);
+});
+
+test('selects only a merged non-main branch from the same repository for deletion', () => {
+  const repo = 'platform/bpm-board';
+  const pull = {
+    body: '', merged: true,
+    base: { ref: 'main', repo: { full_name: repo } },
+    head: { ref: 'preview/bpm-board', sha: 'merged-sha', repo: { full_name: repo } },
+  };
+  assert.equal(mergedPullBranch(pull, repo), 'preview/bpm-board');
+  assert.equal(mergedPullBranch(pull, repo, 'merged-sha'), 'preview/bpm-board');
+  assert.equal(mergedPullBranch(pull, repo, 'new-work-sha'), null);
+  assert.equal(mergedPullBranch({ ...pull, merged: false }, repo), null);
+  assert.equal(mergedPullBranch({ ...pull, base: { ...pull.base, ref: 'develop' } }, repo), null);
+  assert.equal(mergedPullBranch({ ...pull, base: { ...pull.base, repo: { full_name: 'platform/other' } } }, repo), null);
+  assert.equal(mergedPullBranch({ ...pull, head: { ...pull.head, repo: { full_name: 'fork/bpm-board' } } }, repo), null);
+  assert.equal(mergedPullBranch({ ...pull, head: { ...pull.head, ref: 'main' } }, repo), null);
+  assert.equal(mergedPullBranch({ ...pull, head: { ...pull.head, ref: '' } }, repo), null);
 });

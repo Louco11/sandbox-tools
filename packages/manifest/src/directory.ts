@@ -38,6 +38,8 @@ export const ADMINS = 'sandbox-admins';
 export const APPROVERS = 'sandbox-approvers';
 /** Кто собирает тулы агентом (шаг Б6): без этой группы build-time агент не получит доступа к репозиторию. */
 export const DEVELOPERS = 'sandbox-developers';
+/** Виртуальная группа доступа: любой вошедший человек, включая будущих сотрудников. */
+export const EVERYONE = 'sandbox-everyone';
 
 export function parseDirectory(text: string, human?: string): Directory {
   const dir = directorySchema.parse(parse(text) ?? { version: 1 });

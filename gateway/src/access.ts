@@ -11,7 +11,7 @@
  * Источник правды — база: доступ меняют на главной без передеплоя, манифест задаёт начальное значение.
  */
 import { service } from './db.ts';
-import { ADMINS, APPROVERS } from '@sandbox/manifest';
+import { ADMINS, APPROVERS, EVERYONE } from '@sandbox/manifest';
 import { ownersOf } from './directory.ts';
 import { groupsOf } from './groups.ts';
 
@@ -87,6 +87,7 @@ export async function canUse(instance: string, who: Who, owner: string): Promise
     return { ...base, allowed: false, reason: `тул ${toolOf(instance)} закрыт для агентов: владелец разрешил только веб-интерфейс` };
   }
   if (access?.people.includes(who.actor)) return { ...base, allowed: true, reason: 'личное исключение' };
+  if (access?.groups.includes(EVERYONE)) return { ...base, allowed: true, reason: 'вся песочница' };
   const hit = access?.groups.find((g) => groups.includes(g));
   if (hit) return { ...base, allowed: true, reason: `группа ${hit}` };
 

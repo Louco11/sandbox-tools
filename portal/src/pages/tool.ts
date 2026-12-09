@@ -2,8 +2,9 @@
  * /tools/<тул> — страница тула: что умеет, как подключить к агенту, кто пользовался и что записывал (из аудита);
  * владельцу — продлить и удалить; разработчику — превью, ветки, лог последней выкатки.
  */
+import { EVERYONE } from '@sandbox/manifest';
 import { DOMAIN, TOOL_URL } from '../config.ts';
-import type { AccessRequest, Activity, BranchInfo, Deploy, Events, GatewayTool, Manifest, Registry, ToolAccess, ToolMeta } from '../data.ts';
+import type { AccessGroup, AccessRequest, Activity, BranchInfo, Deploy, Events, GatewayTool, Manifest, Registry, ToolAccess, ToolMeta } from '../data.ts';
 import { eventRow } from './events.ts';
 import { ago, badge, branchLine, days, decides, deleteButton, esc, layout, lifetime } from '../html.ts';
 
@@ -21,17 +22,17 @@ function deployLogFor(log: string, tool: string): string {
 function connectBlock(name: string, actor: string | null): string {
   const url = `${TOOL_URL(name)}/mcp`;
   const server = `sandbox-${name}`;
-  const bridge = '<путь к репозиторию>/infra/mcp-bridge.ts';
-  const cursor = JSON.stringify({ mcpServers: { [server]: { command: 'node', args: [bridge, url] } } }, null, 2);
-  const desktop = cursor;
+  const authorization = 'Bearer <личный ключ MCP>';
+  const cursor = JSON.stringify({ mcpServers: { [server]: { url, headers: { Authorization: authorization } } } }, null, 2);
   return `<div class="sx-card pt-tool"><div class="pt-head"><h2>Подключить к агенту</h2></div>
     <div class="sx-muted">Агент получит действия тула как инструменты. Записывать он может только после вашего согласия в чате.</div>
-    <div class="sx-notice" style="margin-top:8px">Сначала один раз войдите: <code>bin/sandbox-mcp login</code> — браузер подтвердит, что это вы${actor ? ` (${esc(actor)})` : ''},
-      и личный ключ ляжет в Keychain. В конфигах ниже ключа нет: мост берёт его сам. Свои ключи — в <a href="/me">кабинете</a>,
-      там же конфиг с ключом для хостов, которые ходят по HTTP напрямую.</div>
-    <div class="pt-sec"><b>Claude Code</b><pre class="pt-code">claude mcp add ${esc(server)} -- node ${esc(bridge)} ${esc(url)}</pre></div>
+    <div class="sx-notice" style="margin-top:8px">Тул уже запущен в песочнице: скачивать репозиторий, устанавливать Node и поднимать локальный мост не нужно.
+      Подключите удалённый MCP-сервер по Streamable HTTP. Ключ действует от вашего имени${actor ? ` (${esc(actor)})` : ''};
+      выпустить его можно в <a href="/me">кабинете</a>.</div>
+    <div class="pt-sec"><b>MCP URL</b><pre class="pt-code">${esc(url)}</pre></div>
+    <div class="pt-sec"><b>Авторизация</b><pre class="pt-code">Authorization: ${esc(authorization)}</pre></div>
+    <div class="pt-sec"><b>Claude Code</b><pre class="pt-code">claude mcp add --transport http ${esc(server)} ${esc(url)} --header "Authorization: ${esc(authorization)}"</pre></div>
     <div class="pt-sec"><b>Cursor — .cursor/mcp.json</b><pre class="pt-code">${esc(cursor)}</pre></div>
-    <div class="pt-sec"><b>Claude Desktop — claude_desktop_config.json</b><pre class="pt-code">${esc(desktop)}</pre></div>
   </div>`;
 }
 
@@ -73,15 +74,25 @@ function requestsBlock(name: string, requests: AccessRequest[]): string {
 }
 
 /** Кому открыт тул: правит владелец или администратор, остальные видят и могут попросить доступ. */
-function accessBlock(name: string, a: ToolAccess | null, may: boolean, actor: string | null, allowed: boolean, myRequest: AccessRequest | null): string {
+function accessBlock(name: string, a: ToolAccess | null, may: boolean, actor: string | null, allowed: boolean, myRequest: AccessRequest | null, available: AccessGroup[], everyoneAllowed: boolean): string {
   if (!a) return '';
   const chips = (xs: string[], kind: 'groups' | 'people') => xs.map((x) => `<span class="sx-badge info">${esc(x)}${may ? `
     <form method="post" action="/tools/${esc(name)}/access" class="pt-inline" style="margin:0 0 0 4px">
       <input type="hidden" name="remove" value="${esc(x)}"><input type="hidden" name="kind" value="${kind}">
-      <button class="sx-btn" style="padding:0 4px;line-height:1">×</button></form>` : ''}</span>`).join(' ');
-  const form = (kind: 'groups' | 'people', placeholder: string) => !may ? '' : `<form method="post" action="/tools/${esc(name)}/access" class="pt-actions" style="margin-top:6px">
-      <input type="hidden" name="kind" value="${kind}"><input class="pt-search" name="add" placeholder="${placeholder}" style="max-width:220px" required>
+      <button class="sx-btn" style="padding:0 4px;line-height:1" aria-label="Убрать ${esc(x)}">×</button></form>` : ''}</span>`).join(' ');
+  const groupOptions = available.filter((g) => !a.groups.includes(g.name));
+  const groupForm = !may ? '' : groupOptions.length ? `<form method="post" action="/tools/${esc(name)}/access" class="pt-actions" style="margin-top:6px">
+      <input type="hidden" name="kind" value="groups"><select class="pt-search" name="add" required style="max-width:260px">
+        <option value="">Выберите группу</option>${groupOptions.map((g) => `<option value="${esc(g.name)}">${esc(g.title)} · ${esc(g.name)}</option>`).join('')}
+      </select><button class="sx-btn">Добавить группу</button></form>` : '<div class="sx-muted" style="margin-top:6px">Все доступные группы уже добавлены.</div>';
+  const personForm = !may ? '' : `<form method="post" action="/tools/${esc(name)}/access" class="pt-actions" style="margin-top:6px">
+      <input type="hidden" name="kind" value="people"><input class="pt-search" name="add" placeholder="логин" style="max-width:220px" required>
       <button class="sx-btn">Добавить</button></form>`;
+  const everyone = !may || !everyoneAllowed ? '' : a.groups.includes(EVERYONE)
+    ? '<div class="sx-notice" style="margin-top:8px">Открыт всей песочнице: любой вошедший сотрудник получит доступ автоматически.</div>'
+    : `<form method="post" action="/tools/${esc(name)}/access" class="pt-actions" style="margin-top:8px">
+        <input type="hidden" name="kind" value="groups"><input type="hidden" name="add" value="${EVERYONE}">
+        <button class="sx-btn primary">Открыть всей песочнице</button></form>`;
   const ask = may || allowed
     ? ''
     : myRequest?.status === 'pending'
@@ -91,20 +102,20 @@ function accessBlock(name: string, a: ToolAccess | null, may: boolean, actor: st
           <input class="pt-search" name="note" placeholder="зачем нужен доступ" style="max-width:320px">
           <button class="sx-btn primary">Попросить доступ</button></form>`;
   return `<div class="sx-card pt-tool"><div class="pt-head"><h2>Доступ</h2><span class="sx-muted">меняется без передеплоя${a.updated_by ? `; правил ${esc(a.updated_by)}` : ''}</span></div>
-    <div class="pt-kv"><span>группы</span><span>${chips(a.groups, 'groups') || '<span class="sx-muted">нет — только владелец</span>'}${form('groups', 'имя группы')}</span>
-      <span>люди-исключения</span><span>${chips(a.people, 'people') || '<span class="sx-muted">нет</span>'}${form('people', 'логин')}</span>
+    <div class="pt-kv"><span>группы</span><span>${chips(a.groups, 'groups') || '<span class="sx-muted">нет — только владелец</span>'}${groupForm}</span>
+      <span>люди-исключения</span><span>${chips(a.people, 'people') || '<span class="sx-muted">нет</span>'}${personForm}</span>
       <span>агенты (MCP)</span><span>${a.agents ? badge('ok', 'разрешены') : badge('warn', 'только веб-интерфейс')}${may ? `
         <form method="post" action="/tools/${esc(name)}/access" class="pt-inline" style="margin-left:8px">
           <input type="hidden" name="agents" value="${a.agents ? 'off' : 'on'}"><button class="sx-btn">${a.agents ? 'Запретить' : 'Разрешить'}</button></form>` : ''}</span></div>
-    ${ask}
-    <div class="sx-muted" style="margin-top:8px">Круг ограничен и со стороны данных: шире, чем разрешил хранитель источника, тул открыть нельзя.
-      Превью ветки видят владелец и одобряющие, а не все группы тула.</div></div>`;
+    ${everyone}${ask}
+    <div class="sx-muted" style="margin-top:8px">Без групп и исключений тул доступен только владельцу. Круг ограничен и со стороны данных:
+      шире, чем разрешил хранитель источника, тул открыть нельзя. Превью видят владелец и одобряющие.</div></div>`;
 }
 
 export function renderTool(p: {
   name: string; t: GatewayTool | undefined; m: Manifest | undefined; meta: ToolMeta | null; registry: Registry | null;
   previews: GatewayTool[]; branches: BranchInfo[]; activity: Activity | Error; last: Events | Error; deploy: Deploy | null;
-  access: ToolAccess | null; mayManage: boolean; allowed: boolean; requests: AccessRequest[]; myRequest: AccessRequest | null;
+  access: ToolAccess | null; accessGroups: AccessGroup[]; mayManage: boolean; allowed: boolean; requests: AccessRequest[]; myRequest: AccessRequest | null;
   actor: string | null; notice: string | null; problem: string | null; errors: Error[];
 }): string {
   const { name, t, m, meta, registry } = p;
@@ -118,6 +129,11 @@ export function renderTool(p: {
       <code class="sx-muted">${esc(w)}</code></li>`;
   }).join('');
   const sourceIds = t?.sources ?? m?.sources ?? [];
+  const restrictions = sourceIds
+    .map((id) => registry?.sources[id]?.allowed_groups ?? [])
+    .filter((groups) => groups.length > 0);
+  const accessGroups = p.accessGroups.filter((g) => restrictions.every((allowed) => allowed.includes(g.name)));
+  const everyoneAllowed = restrictions.every((allowed) => allowed.includes(EVERYONE));
   const sources = sourceIds.map((id) => {
     const src = registry?.sources[id];
     return `<li><a href="/sources/${esc(id)}">${esc(src?.title ?? id)}</a>
@@ -161,6 +177,6 @@ export function renderTool(p: {
   return layout({
     title: meta?.title ?? name, active: 'catalog', actor: p.actor, notice: p.notice, problem: p.problem, errors: p.errors,
     lead: meta?.description ?? (t || m ? 'описание недоступно — тул не отвечает' : 'такого тула нет'),
-    body: `<div class="pt-grid">${p.mayManage ? requestsBlock(name, p.requests) : ''}${about}${accessBlock(name, p.access, p.mayManage, p.actor, p.allowed, p.myRequest)}${p.allowed ? `${actions}${connectBlock(name, p.actor)}${activityBlock(name, p.activity, p.last)}${dev}` : previewLinks ? `<div class="sx-card pt-tool"><h2>Превью</h2>${previewLinks}</div>` : ''}</div>`,
+    body: `<div class="pt-grid">${p.mayManage ? requestsBlock(name, p.requests) : ''}${about}${accessBlock(name, p.access, p.mayManage, p.actor, p.allowed, p.myRequest, accessGroups, everyoneAllowed)}${p.allowed ? `${actions}${connectBlock(name, p.actor)}${activityBlock(name, p.activity, p.last)}${dev}` : previewLinks ? `<div class="sx-card pt-tool"><h2>Превью</h2>${previewLinks}</div>` : ''}</div>`,
   });
 }

@@ -28,20 +28,21 @@ function keyRow(k: McpKey, actor: string): string {
     <td class="pt-actions" style="margin:0">${actions}</td></tr>`;
 }
 
-/** Конфиги подключения с уже вставленным ключом — их видно один раз, вместе с самим ключом. */
+/** Конфиги прямого HTTP-подключения с уже вставленным ключом — их видно один раз, вместе с самим ключом. */
 function configs(key: string): string {
   const url = BUILD_MCP_URL;
   const server = 'sandbox';
   const codex = `[mcp_servers.${server}]\nurl = ${JSON.stringify(url)}\nbearer_token_env_var = "SANDBOX_MCP_KEY"`;
   const cursor = JSON.stringify({ mcpServers: { [server]: { url, headers: { Authorization: `Bearer ${key}` } } } }, null, 2);
   return `<div class="pt-sec"><h3>MCP для создания тулов</h3>
-      <div>Транспорт Streamable HTTP. Для создания тулов нужна группа <code>sandbox-developers</code>.</div>
+      <div>Удалённый сервер, транспорт Streamable HTTP. Репозиторий, Node и локальный мост не нужны. Для создания тулов нужна группа <code>sandbox-developers</code>.</div>
       <pre class="pt-code">${esc(url)}</pre></div>
     <div class="pt-sec"><b>Codex — ~/.codex/config.toml</b><pre class="pt-code">${esc(codex)}</pre>
       <div class="sx-muted">Перед запуском Codex задайте <code>SANDBOX_MCP_KEY</code> в его окружении. Значение — ключ из блока выше, без префикса <code>Bearer</code>.</div></div>
     <div class="pt-sec"><b>Claude Code</b><pre class="pt-code">claude mcp add --transport http ${esc(server)} ${esc(url)} --header "Authorization: Bearer ${esc(key)}"</pre></div>
     <div class="pt-sec"><b>Cursor — .cursor/mcp.json</b><pre class="pt-code">${esc(cursor)}</pre></div>
-    <div class="pt-sec"><b>Claude Desktop — через мост</b><pre class="pt-code">${esc(JSON.stringify({ mcpServers: { [server]: { command: 'node', args: ['<путь к репозиторию>/infra/mcp-bridge.ts', url], env: { SANDBOX_MCP_KEY: key } } } }, null, 2))}</pre></div>
+    <div class="pt-sec"><b>Claude Desktop и другие клиенты</b><div>Выберите подключение Remote MCP / Streamable HTTP, укажите URL выше и заголовок
+      <code>Authorization: Bearer ${esc(key)}</code>. Локальную команду или мост настраивать не нужно.</div></div>
     <div class="sx-muted">Для работы с уже развёрнутым тулом возьмите его настройки MCP на странице тула. Личный ключ подходит для всех тулов, к которым у вас есть доступ.</div>`;
 }
 
@@ -60,7 +61,7 @@ export function renderMe(p: {
   const byAdmin = keys.filter((k) => k.revoked_at && k.revoked_by && k.revoked_by !== p.actor && Date.now() - new Date(k.revoked_at).getTime() < 7 * 86_400_000);
   const warning = byAdmin.length
     ? `<div class="sx-error">Ваш ключ ${byAdmin.map((k) => `«${esc(k.name)}»`).join(', ')} отозвал ${esc(byAdmin[0]!.revoked_by!)}${byAdmin[0]!.revoke_reason ? `: ${esc(byAdmin[0]!.revoke_reason)}` : ''}.
-       Выпустите новый ключ ниже и обновите подключение — <code>bin/sandbox-mcp login</code>.</div>`
+       Выпустите новый ключ ниже и обновите заголовок <code>Authorization</code> в настройках MCP-подключения.</div>`
     : '';
 
   const who = `<div class="sx-card pt-tool"><div class="pt-head"><h2>Это вы</h2><a class="sx-btn" href="/logout">Выйти</a></div>
@@ -80,7 +81,7 @@ export function renderMe(p: {
   const list = `<div class="sx-card pt-tool"><div class="pt-head"><h2>Ключи MCP</h2><span class="sx-muted">ключ у человека, а не у тула: права перечитываются на каждом вызове</span></div>
     ${p.keys instanceof Error ? `<div class="sx-error">${esc(p.keys.message)}</div>` : ''}
     ${keys.length ? `<table class="pt-table"><tr><th>название</th><th>состояние</th><th>последний раз</th><th>выпущен</th><th></th></tr>
-      ${keys.map((k) => keyRow(k, p.actor)).join('')}</table>` : '<div class="sx-muted">ключей нет — агент будет спрашивать вход в браузере каждый раз</div>'}
+      ${keys.map((k) => keyRow(k, p.actor)).join('')}</table>` : '<div class="sx-muted">ключей нет — выпустите ключ, чтобы подключить агента по HTTP</div>'}
     <form method="post" action="/me/keys" class="pt-actions" style="margin-top:12px">
       <input class="pt-search" name="name" placeholder="Название: ноутбук, Claude Desktop" style="max-width:320px" required>
       <button class="sx-btn primary">Выпустить ключ</button></form>

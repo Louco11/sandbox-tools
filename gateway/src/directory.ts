@@ -44,6 +44,10 @@ export function ownersOf(owner: string): Resolved {
   return { ...r, logins: resolve(directory, ADMINS).logins, note: `${r.note}; тул в простое, решают администраторы песочницы` };
 }
 
+export function directoryGroups() {
+  return Object.entries(directory.groups).map(([name, group]) => ({ name, title: group.title || name }));
+}
+
 export function directorySummary() {
   return { ...directoryState, people: Object.keys(directory.people).length, groups: Object.keys(directory.groups).length };
 }

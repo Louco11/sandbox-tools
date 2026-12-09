@@ -24,7 +24,7 @@ import { syncFrameworkPackages } from './framework-packages.ts';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { findFirstIssue, mergedFirstIssuePull, withRevisionProgress, type FirstIssueDetails, type IssuePull, type RevisionProgress } from '../tool-issue.ts';
+import { findFirstIssue, mergedFirstIssuePull, mergedPullBranch, withRevisionProgress, type FirstIssueDetails, type IssuePull, type RevisionProgress } from '../tool-issue.ts';
 import { readToolTlsConfig, requestToolTls, toolTlsHost } from './tool-tls.ts';
 
 const GITEA_URL = process.env.GITEA_URL ?? 'http://gitea:3000';
@@ -90,7 +90,10 @@ async function gitea<T>(path: string, body?: unknown, repo?: string, method = bo
     headers: { Authorization: `Basic ${GITEA_AUTH}`, 'Content-Type': 'application/json' },
     body: body ? JSON.stringify(body) : undefined,
   });
-  if (!res.ok) throw new Error(`Gitea ${repo ?? ''}${path}: ${res.status} ${await res.text().catch(() => '')}`.trim());
+  if (!res.ok) throw Object.assign(
+    new Error(`Gitea ${repo ?? ''}${path}: ${res.status} ${await res.text().catch(() => '')}`.trim()),
+    { status: res.status },
+  );
   return ((res.headers.get('content-type') ?? '').includes('json') ? await res.json() : await res.text()) as T;
 }
 
@@ -102,8 +105,51 @@ async function toolRepos(): Promise<string[]> {
 
 interface Branch { name: string; commit: { id: string; timestamp: string } }
 interface CombinedStatus { statuses: { context: string; status: string }[] | null }
+interface NumberedIssuePull extends IssuePull { number: number }
 
 const nextIssueCheck = new Map<string, number>();
+const nextMergedBranchCheck = new Map<string, number>();
+const deletedMergedPulls = new Set<string>();
+
+/** После мержа в main удаляем исходную ветку. Отзыв её превью выполняет dropGone на этом же цикле. */
+async function dropMergedBranches(repo: string): Promise<void> {
+  if ((nextMergedBranchCheck.get(repo) ?? 0) > Date.now()) return;
+  nextMergedBranchCheck.set(repo, Date.now() + 15_000);
+  for (let page = 1; ; page++) {
+    const pulls = await gitea<NumberedIssuePull[]>(`/pulls?state=closed&limit=50&page=${page}`, undefined, repo);
+    if (!pulls.length) break;
+    for (const pull of pulls) {
+      const branch = mergedPullBranch(pull, repo);
+      if (!branch) continue;
+      // Номер PR важен: после мержа разработчик может завести новую ветку с тем же именем.
+      const key = `${repo}:${pull.number}`;
+      if (deletedMergedPulls.has(key)) continue;
+      try {
+        const path = `/branches/${encodeURIComponent(branch)}`;
+        const current = await gitea<Branch>(path, undefined, repo);
+        // После перезапуска здесь видны все старые PR. Если имя ветки использовали заново,
+        // старый PR не должен удалить новые коммиты: удаляем только ту ревизию, которую мержили.
+        if (!mergedPullBranch(pull, repo, current.commit.id)) {
+          deletedMergedPulls.add(key);
+          log({ type: 'merged_branch_kept', repo, branch, pull: pull.number, reason: 'у ветки другой SHA' });
+          continue;
+        }
+        await gitea(path, undefined, repo, 'DELETE');
+      } catch (error) {
+        // Ветка могла быть удалена самой Gitea или человеком: цель уже достигнута.
+        if ((error as { status?: number }).status === 404) {
+          deletedMergedPulls.add(key);
+          log({ type: 'merged_branch_absent', repo, branch, pull: pull.number });
+          continue;
+        }
+        log({ type: 'merged_branch_delete_failed', repo, branch, error: (error as Error).message });
+        continue; // Не запоминаем ошибку: следующий штатный проход повторит удаление.
+      }
+      deletedMergedPulls.add(key);
+      log({ type: 'merged_branch_deleted', repo, branch, pull: pull.number });
+    }
+  }
+}
 
 async function syncToolIssue(repo: string, branch: Branch | undefined, expired: boolean) {
   if ((nextIssueCheck.get(repo) ?? 0) > Date.now()) return;
@@ -437,16 +483,19 @@ async function dropLegacyPreviews(): Promise<void> {
 
 async function sweep(): Promise<void> {
   // Монорепозиторий платформы: main → публикация пакетов каркаса.
+  await dropMergedBranches(REPO).catch((e: Error) => log({ type: 'merged_branch_cleanup_failed', repo: REPO, error: e.message }));
   const main = await gitea<Branch>('/branches/main', undefined, REPO);
   if (done[`${REPO}:main`] !== main.commit.id) await process1(REPO, 'main', main.commit.id);
 
   // Тулы: репозитории с topic sandbox-tool.
   const repos = await toolRepos();
   for (const repo of nextIssueCheck.keys()) if (!repos.includes(repo)) nextIssueCheck.delete(repo);
+  for (const repo of nextMergedBranchCheck.keys()) if (!repos.includes(repo) && repo !== REPO) nextMergedBranchCheck.delete(repo);
   await dropGoneRepos(new Set(repos));
   const staleBefore = Date.now() - PREVIEW_STALE_DAYS * 86_400_000;
   for (const repo of repos) {
     const tool = repo.split('/')[1]!;
+    await dropMergedBranches(repo).catch((e: Error) => log({ type: 'merged_branch_cleanup_failed', repo, error: e.message }));
     const branches = await gitea<Branch[]>('/branches?limit=100', undefined, repo);
     const wanted = branches.filter((b) => b.name === 'main' || b.name === `preview/${tool}`);
     const alive = new Set(wanted.filter((b) => b.name === 'main' || new Date(b.commit.timestamp).getTime() > staleBefore).map((b) => b.name));

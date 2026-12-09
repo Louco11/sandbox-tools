@@ -10,7 +10,7 @@ import { HttpError, badRequest, forbidden, unauthorized } from './errors.ts';
 import { parseActor, type CallContext } from './context.ts';
 import { createMcpServer } from './mcp.ts';
 import { platformState, pruneTools, reaperState, toolActivity } from './platform.ts';
-import { ownersOf, resolveName } from './directory.ts';
+import { directoryGroups, ownersOf, resolveName } from './directory.ts';
 import { HEADER as IDENTITY_HEADER, identityOf } from './identity.ts';
 import { metrics, visibleTools } from './metrics.ts';
 import { events, eventsByActor, type EventFilter } from './events.ts';
@@ -450,6 +450,14 @@ app.post('/v1/admin/sources/audit', route(async (req, res) => {
 app.get('/v1/admin/groups', route(async (req, res) => {
   requireAdmin(req, 'groups.read');
   res.json({ groups: await listGroups() });
+}));
+
+/** Все существующие группы для выбора владельцем: и из справочника, и заведённые администратором. */
+app.get('/v1/admin/groups/available', route(async (req, res) => {
+  requireAdmin(req, 'groups.read');
+  const all = new Map(directoryGroups().map((g) => [g.name, g]));
+  for (const g of await listGroups()) all.set(g.name, { name: g.name, title: g.title });
+  res.json({ groups: [...all.values()].sort((a, b) => a.name.localeCompare(b.name)) });
 }));
 
 // Группы человека — их сервис личности кладёт в личность вместе с группами IdP.
