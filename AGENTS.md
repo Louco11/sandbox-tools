@@ -381,7 +381,17 @@ bin/sandbox-mcp           # единая точка входа MCP для люб
 
 ## Подключение агентов
 
-Все агенты запускают один `bin/sandbox-mcp`; конфиги в репозитории, их генерирует `make agents`
+Для создания тулов подключи сервер `sandbox` по Streamable HTTP
+(`http://tools.localhost:18000/build/mcp`, адрес своего стенда см. на странице «Создать тул»).
+Выпусти личный ключ в кабинете `/me` и задай `Authorization: Bearer <ключ>` в настройках клиента.
+Нужна группа `sandbox-developers`. Цикл без рабочей копии:
+`list_sources` → `scaffold_tool` → `submit_revision { tool_id, base_sha, idempotency_key, files }`
+→ `get_revision_status { tool_id, sha }` → просмотр превью человеком →
+`open_pull_request { name, sha, title, description }`. Передавай только `tool.yaml` и исходники из `src/` и `ui/`;
+первый запрос включает манифест. Следующую ревизию отправляй с SHA предыдущей. PR одобряет и мержит человек.
+
+Для локальной разработки с клоном, задач на коннектор и run-time тулов доступен `bin/sandbox-mcp`;
+конфиги в репозитории генерирует `make agents`
 (и `scaffold_tool` — новый тул сразу виден всем агентам как `sandbox-<имя>`).
 
 | Агент | Правила | MCP |

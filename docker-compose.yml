@@ -377,6 +377,8 @@ services:
     environment:
       GATEWAY_URL: http://gateway:8080
       GATEWAY_PORTAL_TOKEN: ${GATEWAY_PORTAL_TOKEN:?run make env}
+      SANDBOX_SCHEME: ${SANDBOX_SCHEME:-http}
+      SANDBOX_PORT_SUFFIX: "${SANDBOX_PORT_SUFFIX-:18000}"
       SANDBOX_DOMAIN: ${SANDBOX_DOMAIN:-tools.localhost}
       GITEA_PUBLIC_URL: ${SANDBOX_GITEA_SCHEME:-http}://${SANDBOX_GITEA_HOST:-${SANDBOX_HOST:-localhost}}${SANDBOX_GITEA_SUFFIX-:13000}
       GITEA_URL: http://gitea:3000
@@ -493,6 +495,33 @@ services:
       retries: 60
     restart: unless-stopped
 
+  # Build-time MCP: принимает исходники, Gitea и деплоер выполняют существующий конвейер.
+  mcp-sandbox:
+    build:
+      context: .
+      dockerfile: mcp-sandbox/Dockerfile
+    environment:
+      SANDBOX_SCHEME: ${SANDBOX_SCHEME:-http}
+      SANDBOX_PORT_SUFFIX: "${SANDBOX_PORT_SUFFIX-:18000}"
+      SANDBOX_DOMAIN: ${SANDBOX_DOMAIN:-tools.localhost}
+      IDENTITY_URL: http://identity:8080
+      GITEA_URL: http://gitea:3000
+      GITEA_PUBLIC_URL: ${SANDBOX_GITEA_SCHEME:-http}://${SANDBOX_GITEA_HOST:-${SANDBOX_HOST:-localhost}}${SANDBOX_GITEA_SUFFIX-:13000}
+      GATEWAY_URL: http://gateway:8080
+      DEPLOYER_URL: http://deployer:8080
+    networks: [control]
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: sandbox_control
+      traefik.http.routers.build-mcp.rule: Host(`${SANDBOX_DOMAIN:-tools.localhost}`) && Path(`/build/mcp`)
+      traefik.http.services.build-mcp.loadbalancer.server.port: "8080"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:8080/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
   traefik:
     image: traefik:v3.5
     command:
@@ -505,7 +534,7 @@ services:
       - "${SANDBOX_BIND:-127.0.0.1}:18000:80"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
-    networks: [edge, tools]
+    networks: [edge, tools, control]
     labels:
       traefik.enable: "true"
       traefik.http.routers.dashboard.rule: Host(`traefik.${SANDBOX_DOMAIN:-tools.localhost}`)
