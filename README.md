@@ -106,3 +106,10 @@ configuration, the employee directory is a stub, a tool's secret is visible in `
 the Gitea admin account lives in `.env`. Do not point this at real data as is — see [SECURITY.md](SECURITY.md).
 
 [Apache-2.0](LICENSE) · [NOTICE](NOTICE)
+
+### Public export
+
+`make public` builds a separate tree in `dist/public`. The exported source registry and staff directory
+come from the reviewed demo fixtures in `publish/registry/`. Keep deployment-specific source definitions,
+connector endpoints and staff details in the local registry. Review any new connector before adding it
+to the public export.

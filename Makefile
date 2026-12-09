@@ -29,7 +29,7 @@ internet: stand ## HTTPS наружу с этой машины: make internet DO
 internet-off: stand ## Вернуть стенд на HTTP:18000 / 127.0.0.1
 	@./infra/internet.sh disable
 
-public: ## Публичный экспорт в dist/public: платформа без тулов, секретов и личных данных (не пушит)
+public: ## Публичный экспорт в dist/public: платформа с демо-источниками без тулов и настроек стенда
 	@./infra/publish.sh
 
 
